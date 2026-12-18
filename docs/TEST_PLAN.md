@@ -1,8 +1,8 @@
 # TEST_PLAN.md — テスト計画（案）
 
-- 版：**v0.2（2026-12-18、Neon 構成）**。v0.1（Phase 0 ドラフト、Supabase 前提）を改訂。作成：Agent 09 / Agent 10
-- 状態：**計画のみ。コードとテスト環境はまだ無く、テストは1件も実施していない**。Neon・Vercel のアカウントにも接続していない。1つのサブエージェントが Agent 09（セキュリティ）と Agent 10（QA）を兼務して作成した
-- 前提資料：DECISIONS.md（D-001〜D-049。D-041 の構成方針を前提、D-028〜D-049 を優先、D-027 は廃止）、SECURITY.md v0.2、SAFETY.md v0.1、REQUIREMENTS.md v0.2、DB_PLATFORM_EVALUATION.md。テーブル名・列名・ロール名は DATABASE.md v0.2、エンドポイント名・エラーコードは API.md v0.2、PIN・ロックの数値は SECURITY.md に合わせた（Agent 04 による文書間の整合で修正）
+- 版：**v0.3（2026-12-18、スパイク反映）**。技術スパイク②③の結果（docs/spikes/SPIKE_AUTH_RLS.md）と PM 判断 D-052〜D-056 を Agent 04 が反映した（変更点は §0.1。**Agent 09・10 の確認は未実施**）。v0.2（Neon 構成）は v0.1（Phase 0 ドラフト、Supabase 前提）を Agent 09 / Agent 10 が改訂したもの
+- 状態：**計画のみ。本計画のテストは本実装に対して1件も実施していない**。Neon・Vercel のアカウントにも接続していない。技術スパイク②③で、一部の観点に近い内容を使い捨てのコードとローカルの PostgreSQL 16 で確かめた（参考。§0.1）。v0.2 は1つのサブエージェントが Agent 09（セキュリティ）と Agent 10（QA）を兼務して作成した
+- 前提資料：DECISIONS.md（D-001〜D-056。D-041 の構成方針を前提、D-028〜D-056 を優先、D-027 は廃止）、SECURITY.md v0.3、SAFETY.md v0.1、REQUIREMENTS.md v0.2、DB_PLATFORM_EVALUATION.md、docs/spikes/SPIKE_AUTH_RLS.md。テーブル名・列名・ロール名は DATABASE.md v0.3、エンドポイント名・エラーコードは API.md v0.3、PIN・ロックの数値は SECURITY.md に合わせた（Agent 04 による文書間の整合で修正）
 - 表記：【要確認】【要検証】【要判断】【初期案】は SECURITY.md と同じ意味
 
 ---
@@ -14,6 +14,18 @@
 - 安全レビューの指摘に対応するテストを追加：緊急連絡先（ログイン前・ロック中・未登録・一部登録・ログアウト後。D-029）、必須文言の表示場所、AI 提案の未判断・ラベル（D-035）、新しい版と「口頭で伝えて」（D-034）、ダッシュボードの「記録なし（未受信の可能性あり）」と取得時刻（D-033）、事後記入（D-030）、恒久エラーの破棄（D-039）、禁止表現の語形変化（D-037）、iOS の Cookie セッション維持（スパイク）
 - 決定済みになった【要確認】を DECISIONS の ID に置き換え（例：未送信の警告は30分＝D-039、ダッシュボードの「未同期」の定義＝D-033、PIN は登録済み端末だけ＝D-011・D-040）
 - 設計書 v0.2 作成時の PM 判断のテストを追加：Better Auth 用ロールの分離（D-045。RLS-01・16）、管理者が全現場で職長の権限を兼ねる（D-046。AUTHZ-14）、セッション変数の未設定時（D-047。RLS-07、WRAP-02）、作業日前に確定と受付時刻の併記（D-043、D-048。DISP-08・09）、職長による端末登録の解除・招待の再発行（D-049。AUTHZ-15）。失敗回数の記録（AUTH-15）、担当外の作業員の参加コード入力（AUTHZ-09）を明確にした
+
+### 0.1 v0.2 からの変更（v0.3：技術スパイク②③の反映）
+
+| 変更 | 根拠 | 該当 |
+|---|---|---|
+| RLS-01：「RLS が有効（FORCE も）」を「RLS が有効、FORCE は付けない（意図的）」に変更。「`private` の関数に PUBLIC の EXECUTE がない」を追加 | D-052、D-053 | §5.1 |
+| RLS-09：`unlock_pin`・`revoke_user_sessions` に他社の `member_id` を渡す → `TARGET_NOT_FOUND`、`confirm_ky_sheet` に他社のシート ID を渡す → 見つからない、を列挙 | T0-16、D-052 | §5.1 |
+| WRAP-02：`withTenantTx(userId, fn)` の形にそろえる | D-054 | §5.1 |
+| CSRF-01：ログイン前の独自エンドポイント（`formCsrfMiddleware`）を対象に含め、テストでは Origin の確認を明示的に有効にする | D-055 | §2、§5.12 |
+| RLS-15：列単位の権限を使う表を、本実装の Drizzle の定義（許可した列だけ）で読み書きできることを含める | D-056 | §5.1 |
+
+**スパイクで近い内容を確かめた観点（参考）**：次は本計画のテストの合格ではない。使い捨てのコードとローカルの PostgreSQL 16（Neon ではない、PgBouncer なし、Next.js のサーバなし）で、近い内容が期待どおりに動いたというだけで、Phase 1 で本実装に対して作り直す。RLS-01 の一部（ロールの属性・所有者・auth の表と業務の表の権限の分離）、RLS-02・04・07（スパイクの5表で）、RLS-05（UPDATE のみ）、RLS-08（node-postgres のプールで。プーラーなし）、RLS-09（`unlock_pin`・`revoke_user_sessions`・`confirm_ky_sheet`）、RLS-16、WRAP-02、WRAP-03／SEC-06（所有者の接続の拒否）、AUTH-01・04（端末の秘密値）・07（監査ログを除く）・09・10・11、AUTH-12（`/sign-in/email` のレート制限）、AUTH-15（PIN の誤りのみ）、CSRF-01（独自エンドポイントへの別オリジンの POST）。
 
 ## 1. 方針
 
@@ -42,6 +54,7 @@
 - Playwright で Service Worker を扱えるのは Chromium 系だけ。Service Worker にかかわる E2E は Chromium で行い、WebKit は実機で補う
 - EXIF 除去はブラウザの機能を使う想定のため、Playwright のブラウザ内で処理して出力を検査する【要検証】
 - Better Auth のレート制限は開発モードでは既定で無効。レート制限のテストでは**テスト環境で明示的に有効にする**（有効にしないと「制限がかからない」ことに気づけない）
+- 同じく Better Auth は `NODE_ENV=test` のとき Origin の確認を省く。テストの設定では **`advanced.disableOriginCheck: false` を明示**し、本番と同じく確認させる（D-055。スパイク §3-4）
 
 ## 3. テスト環境とテストデータ
 
@@ -65,7 +78,7 @@ Web で確認した結果（2026-12-18）、**Neon のブランチはテスト�
 | (a) CI 内の Postgres（Docker のサービスコンテナ） | マイグレーションから毎回作成。本番と同じメジャーバージョン | 無料、速い、外部に依存しない、PR ごとに実行できる | Neon 固有の挙動（`neon_superuser` のメンバー、PgBouncer のトランザクションモードのプール）は再現しない。PgBouncer をコンテナで足せばプールの挙動に近づけられる【要検証】 |
 | (b) Neon のブランチ | GitHub Actions（`neondatabase/create-branch-action`。接続先 `db_url` と、プール経由の `db_url_pooled` を出力）で実行ごとに作り、終わったら削除。期限（TTL）を付けて消し忘れを防ぐ | 本物のプールとロールの属性で確かめられる（RLS-01 の `neon_superuser`、RLS-08、WRAP-03） | 無料プランはブランチがプロジェクトあたり10個（ルートを含む）。計算資源の同時稼働に上限があり、超えると接続できない。**ブランチは親のデータを複製する**ため、親は架空データだけのブランチにする。データを複製しない schema-only ブランチもある（ベータ、無料プランはルートブランチ3つまで）。Neon の API キーを GitHub のシークレットに置く |
 
-推奨【初期案】：PR ごとの RLS・WRAP テストは (a)、main への統合時と夜間に (b) で Neon 固有の項目（RLS-01 の一部、RLS-08、WRAP-03）を実行する。Neon の手順も、`app_user` でプール経由の接続を使って確かめるよう勧めており、ローカルではプールを再現できないとしている。Neon の手順は本番ブランチから作る例だが、本番には実在の個人データが入るため、**(b) は本番（パイロット）のブランチから作らない**。ブランチの作成・削除の仕組みは Agent 11 が用意する。Neon のブランチに `app_user` とその権限が複製されるかは【要検証】（DATABASE.md v0.2 の V-4）。
+推奨【初期案】：PR ごとの RLS・WRAP テストは (a)、main への統合時と夜間に (b) で Neon 固有の項目（RLS-01 の一部、RLS-08、WRAP-03）を実行する。Neon の手順も、`app_user` でプール経由の接続を使って確かめるよう勧めており、ローカルではプールを再現できないとしている。Neon の手順は本番ブランチから作る例だが、本番には実在の個人データが入るため、**(b) は本番（パイロット）のブランチから作らない**。ブランチの作成・削除の仕組みは Agent 11 が用意する。Neon のブランチに `app_user` とその権限が複製されるかは【要検証】（DATABASE.md v0.3 の V-4。Phase 1 着手の条件：TASKS.md）。
 
 ### 3.3 テストデータ（すべて架空）
 
@@ -103,7 +116,7 @@ Web で確認した結果（2026-12-18）、**Neon のブランチはテスト�
 
 | ID | 内容 | 種別 | レベル |
 |---|---|---|---|
-| RLS-01 | 自己点検 SQL：全業務テーブルで RLS が有効（FORCE も）、`tenant_id NOT NULL`。`app_user`・`auth_user` は BYPASSRLS・スーパーユーザー・CREATEROLE でなく、`neon_superuser` のメンバーでなく（(b) で確認）、テーブル・関数を所有しない。SECURITY DEFINER 関数はすべて `search_path` を設定。view は `security_invoker`。`app_user` に監査ログの UPDATE・DELETE・TRUNCATE 権限がない。`app_user` に Better Auth の表（auth_*）と `private.auth_*` の権限がなく、`auth_user` に業務テーブルの権限がない（D-045。SECURITY.md §3.4.2、DATABASE.md §4.5）。新しいテーブルを足して RLS を忘れたら失敗する（`tenant_id` を持たない表は許可リストで管理） | 異 | D |
+| RLS-01 | 自己点検 SQL：全業務テーブルで RLS が有効、**FORCE は付けない（意図的。`relforcerowsecurity` が偽であることを確かめる。付けると補助関数が所属を引けず正規の利用者も0件になる。D-052）**、`tenant_id NOT NULL`。**`private` の関数に PUBLIC の EXECUTE がない**（D-053）。`app_user`・`auth_user` は BYPASSRLS・スーパーユーザー・CREATEROLE でなく、`neon_superuser` のメンバーでなく（(b) で確認）、テーブル・関数を所有しない。SECURITY DEFINER 関数はすべて `search_path` を設定。view は `security_invoker`。`app_user` に監査ログの UPDATE・DELETE・TRUNCATE 権限がない。`app_user` に Better Auth の表（auth_*）と `private.auth_*` の権限がなく、`auth_user` に業務テーブルの権限がない（D-045。SECURITY.md §3.4.2、DATABASE.md §4.5）。新しいテーブルを足して RLS を忘れたら失敗する（`tenant_id` を持たない表は許可リストで管理） | 異 | D |
 | RLS-02 | 正しいセッション変数（会社A）で、会社B の行を SELECT → 全テーブル0件 | 異 | D |
 | RLS-03 | 利用者は会社A のまま、`app.tenant_id` を会社B に偽装 → SELECT 0件、書き込みは失敗（ポリシーの所属の確認が効く） | 異 | D |
 | RLS-04 | 会社A の文脈で `tenant_id = B` の INSERT → 拒否 | 異 | D |
@@ -111,16 +124,16 @@ Web で確認した結果（2026-12-18）、**Neon のブランチはテスト�
 | RLS-06 | 自社の行の `tenant_id` を B に書き換える UPDATE → 拒否 | 異 | D |
 | RLS-07 | セッション変数を設定しない（`app.user_id`・`app.tenant_id` の片方・両方）→ 全業務テーブルで SELECT は**0件**（エラーにならない）、書き込みは失敗（D-047。DATABASE.md §4.2） | 異 | D |
 | RLS-08 | 持ち越しがない：プール経由の接続で、トランザクション1で会社A を設定してコミット → 次のトランザクション（設定なし）で会社A のデータが見えない。会社A・B の要求を並行して大量に流し、取り違えが0件 | 異 | D（(b) で実施） |
-| RLS-09 | SECURITY DEFINER 関数（招待の照合、端末登録、PIN 照合、確定処理など）に会社B のシート ID・他人の端末 ID を渡す → 拒否 | 異 | D |
+| RLS-09 | SECURITY DEFINER 関数（RLS の外で動く。D-052）に他社・他人の ID を渡す → 拒否し、対象の状態が変わらない。少なくとも次を列挙する：(1) 会社A の管理者・職長の文脈で `private.unlock_pin`・`private.revoke_user_sessions` に**会社B の `member_id`** → `TARGET_NOT_FOUND`、会社B の作業員の PIN のロック・セッションは変わらない（T0-16。管理者の分岐でも拒否されること）。対照として自社の担当作業員には成功する (2) `private.confirm_ky_sheet` に会社B のシート ID → 見つからない（API では 404 `KY_NOT_FOUND`）(3) 招待の照合・端末登録・PIN 照合（`private.auth_*`）に他人の端末 ID・秘密値 → 拒否 | 異 | D |
 | RLS-10 | view 経由で他社のデータが見えない | 異 | D |
 | RLS-11 | 利用停止にした利用者：有効なセッションと正しいセッション変数でも全テーブル0件 | 異 | D・E |
 | RLS-12 | テストが本当に失敗しうることの確認：一時的に `using (true)` のポリシーを足す、またはテストの接続を所有者ロールに替える → テストが失敗する | 異 | D |
 | RLS-13 | Blob：他社のパスへのアップロード用トークンの発行、他社の添付 ID での表示要求 → 拒否。署名付きURL はパスを変えると使えない、期限切れで使えない、`get` 用で `put` できない | 異 | D・E |
 | RLS-14 | ダッシュボード・PDF・AI・`POST /api/sync` の応答に他社のデータが含まれない | 異 | E |
-| RLS-15 | 自社のデータは期待どおり読み書きできる（拒否しすぎていない） | 正 | D |
+| RLS-15 | 自社のデータは期待どおり読み書きできる（拒否しすぎていない）。列単位の権限を使う表（`ky_sheets` の INSERT、`memberships` の INSERT、`registered_devices` の SELECT など）は、本実装の Drizzle の定義（許可した列だけ。D-056、DATABASE.md §4.5）を通して確かめる | 正 | D |
 | RLS-16 | ロールの分離（D-045）：`app_user` で `auth_users`・`auth_sessions`・`auth_accounts` を SELECT・UPDATE・DELETE → 権限エラー。`auth_user` で業務テーブル（`ky_sheets`・`memberships` など）を SELECT・INSERT → 権限エラー。`app_user` で `private.auth_*` を実行 → 権限エラー | 異 | D |
 | WRAP-01 | 静的：`pg` のプール・Drizzle の接続の作成と生の接続の import が DB モジュールの外にない（ESLint の import 制限と CI の検査）。コードに `set_config(…, false)` と `SET`（セッション単位）がない | 異 | 静的 |
-| WRAP-02 | 実行時（D-047）：(1) `withTenantTx` に利用者 ID が空、または有効な所属がない利用者を渡す → 業務クエリ（`fn`）が**1回も実行されず**エラー（`AUTH_REQUIRED` / `MEMBERSHIP_INACTIVE`）になる（`fn` の呼び出し回数で確認）。(2) ラッパーを通さずにクエリを実行するテスト用の呼び出し → 業務データが0件で、書き込みは失敗する（RLS-07 と同じ仕組み） | 異 | U・D |
+| WRAP-02 | 実行時（D-047）：(1) `withTenantTx(userId, fn)`（D-054）に利用者 ID が空、または有効な所属がない利用者を渡す → 業務クエリ（`fn`）が**1回も実行されず**エラー（`AUTH_REQUIRED` / `MEMBERSHIP_INACTIVE`）になる（`fn` の呼び出し回数で確認）。(2) ラッパーを通さずにクエリを実行するテスト用の呼び出し → 業務データが0件で、書き込みは失敗する（RLS-07 と同じ仕組み） | 異 | U・D |
 | WRAP-03 | 起動時の確認：接続文字列を所有者ロールにしてアプリを起動 → DB 操作を拒否し、エラーを記録する（SECURITY.md §3.4.2） | 異 | D（(b) で実施） |
 | WRAP-04 | 入口の一覧テスト：すべての Route Handler と Server Action を一覧にし（取り出し方は【要検証】）、未ログイン・他社のセッション・権限のないロールで直接呼ぶ → 401/403（ログイン前の入口として許可したものを除く）。一覧にない入口が増えたら失敗する | 異 | E |
 
@@ -341,7 +354,7 @@ SECURITY.md §3.5 の権限マトリクスを表形式のテストデータに�
 | WEB-01 | セキュリティヘッダ（CSP、`Permissions-Policy: geolocation=()` など）が付いている | 正 | E |
 | WEB-02 | ヒヤリハット本文などに入れたスクリプトが実行されない | 異 | E |
 | WEB-03 | エラー画面に内部情報が出ない | 異 | E |
-| CSRF-01 | 別オリジンから Better Auth の入口（ログイン・ログアウト・PIN 照合）へ Cookie つきで POST → 拒否 | 異 | E |
+| CSRF-01 | 別オリジンから Better Auth の入口（ログイン・ログアウト）と、**ログイン前の独自エンドポイント**（`/worker-device/preview`・`activate`・`pin-login`、`/staff-invite/preview`・`accept`。Cookie なし）へ POST → 403 で拒否（独自エンドポイントは `formCsrfMiddleware` による。D-055）。テストの設定では `advanced.disableOriginCheck: false` を明示する（§2 の注意） | 異 | D・E |
 | CSRF-02 | 別オリジンから自前の Route Handler（`POST /api/sync`、AI、アップロード用トークン、PDF）へ Cookie つきで要求 → Origin の確認で拒否 | 異 | E |
 | CSRF-03 | 自前の Route Handler が `application/json` 以外（`application/x-www-form-urlencoded`・`multipart/form-data`・`text/plain`）の状態変更要求を拒否する | 異 | E |
 | CSRF-04 | GET で状態が変わる入口がない（WRAP-04 の入口の一覧で確認） | 異 | 静的・E |
@@ -442,7 +455,7 @@ CLAUDE.md 第5章により、安全にかかわる機能は Agent 03 の追加�
 
 ## 9. 実機・クラウド環境が必要で、この環境ではできないもの
 
-この作業環境（クラウド上のエージェント実行環境）では実機の操作ができない。また、コードも CI もまだ無く、Neon・Vercel のアカウントにも接続していないため、**自動テストも含めて1件も実施していない**。次の項目は人が実機で行うか、クラウド環境の用意が必要である【要判断：誰が、どの端末で行うか】。クラウドの実機テストサービスは有料のため、使う場合はユーザーの承認が必要（CLAUDE.md 第9章）。
+この作業環境（クラウド上のエージェント実行環境）では実機の操作ができない。また、本実装のコードはまだ無く、Neon・Vercel のアカウントにも接続していないため、**本計画のテストは自動テストも含めて1件も実施していない**（スパイク②③の参考確認は §0.1。ローカルの PostgreSQL 16 だけ）。次の項目は人が実機で行うか、クラウド環境の用意が必要である【要判断：誰が、どの端末で行うか】。クラウドの実機テストサービスは有料のため、使う場合はユーザーの承認が必要（CLAUDE.md 第9章）。
 
 **実機が必要なもの**
 
@@ -460,7 +473,7 @@ CLAUDE.md 第5章により、安全にかかわる機能は Agent 03 の追加�
 | 古い・安い Android 端末での速度 | 実機の性能 | Phase 5 |
 | 共有端末（タブレット）での共有端末モードの運用 | 現場の運用 | Phase 3 |
 
-**クラウド環境（Neon・Vercel）が必要なもの**：Neon のプール経由の持ち越しがないこと（RLS-08）、`neon_superuser` に入っていないこと（RLS-01 の一部）、起動時の接続ロールの確認（WRAP-03）、Blob の署名付きURL（RLS-13、SEC-08）、`Secure` 付きの Cookie（SESS-09。HTTPS が必要）、環境の分離（SEC-07）。
+**クラウド環境（Neon・Vercel）が必要なもの**：Neon のプール経由の持ち越しがないこと（RLS-08）、`neon_superuser` に入っていないこと・`neondb_owner` の属性・スキーマを指定しない `ALTER DEFAULT PRIVILEGES` が Neon で効くこと（RLS-01 の一部。D-052・D-053）、起動時の接続ロールの確認（WRAP-03）、連携が入れる `DATABASE_URL` のロール（T0-17）、Blob の署名付きURL（RLS-13、SEC-08）、`Secure` 付きの Cookie（SESS-09。HTTPS が必要）、環境の分離（SEC-07）。
 
 対象の端末：iOS Safari と Android Chrome の最新2版程度（REQUIREMENTS.md §5）。用意できる実機の機種と OS の版は【要確認】。
 

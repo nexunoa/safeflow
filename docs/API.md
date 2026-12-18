@@ -1,8 +1,8 @@
 # API.md — API 設計（Next.js Route Handler・同期 API・Better Auth）
 
-- 版：v0.2（2026-12-18、Neon 構成）。v0.1（Supabase の直接アクセス・RPC 前提）を D-041 に合わせて書き直し、Phase 0 レビュー指摘への PM 判断（D-028〜D-040）と設計書 v0.2 作成時の PM 判断（D-042〜D-049）を反映した。作成：Agent 04
-- 状態：**設計のみ。未実装・環境未構築・未テスト**。コード例は説明用の擬似コード
-- 前提資料：REQUIREMENTS.md v0.2、SAFETY.md、ARCHITECTURE.md v0.2、DECISIONS.md（D-001〜D-049。D-028〜D-049 は他の文書より優先。D-027 は廃止）、DATABASE.md v0.2、SECURITY.md、SCREENS.md、DESIGN_SYSTEM.md
+- 版：**v0.3（2026-12-18、スパイク反映）**。技術スパイク②③の結果（docs/spikes/SPIKE_AUTH_RLS.md）と PM 判断 D-052〜D-056 を反映した（変更点は §0.3）。v0.2（Neon 構成）は v0.1（Supabase の直接アクセス・RPC 前提）を D-041 に合わせて書き直し、D-028〜D-040・D-042〜D-049 を反映したもの。作成：Agent 04
+- 状態：**設計のみ。本実装なし・Neon 環境未構築**。コード例は説明用の擬似コード。認証 API（§3）の一部はスパイクの使い捨てのコードで、Next.js を使わずローカルで確かめた
+- 前提資料：REQUIREMENTS.md v0.2、SAFETY.md、ARCHITECTURE.md v0.3、DECISIONS.md（D-001〜D-056。D-028〜D-056 は他の文書より優先。D-027 は廃止）、DATABASE.md v0.3、SECURITY.md v0.3、SCREENS.md、DESIGN_SYSTEM.md、docs/spikes/SPIKE_AUTH_RLS.md
 - **エンドポイント名・操作種別（`op_type`）・エラーコードは本書を、テーブル名・列名・ロール名・列挙値は DATABASE.md を正とする**
 - 表記：【要検証】＝試して確かめる、【要確認】＝資料・関係者に確認する、【初期案】＝根拠のある仮の値。判断済みの事項は DECISIONS の ID で参照する
 
@@ -42,6 +42,16 @@
 | Q-5 | 事後の確定を拒否するか | 拒否せず「事後記入」（D-030） |
 | Q-6 | 未送信があるときのログアウト | 止める（D-012）。恒久エラーの操作は確認のうえ破棄でき、監査ログに残る（D-039） |
 
+### 0.3 v0.2 からの変更（v0.3：技術スパイク②③の反映）
+
+| 変更 | 根拠 | 該当 |
+|---|---|---|
+| `withTenantTx(userId, fn)` にそろえる（テナントは所属から引き、クライアントから受け取らない） | D-054 | §2.1 |
+| ログイン前の独自エンドポイント（§3.2〜§3.6）に `formCsrfMiddleware` を付ける。テストでは Origin の確認を明示的に有効にする | D-055 | §3 冒頭 |
+| 職長・管理者のパスワードは `ctx.context.password.hash` でハッシュする | スパイク B5、§3-5 | §3.3 |
+| PIN のロック解除・セッションの失効で、他社の人の ID は 404（DB 関数は `TARGET_NOT_FOUND`） | T0-16、D-052 | §4.5 |
+| 要検証事項の結果（A-V1 はローカルで一部確認、A-V5 はローカルのプールで確認・Neon のプーラーは未検証） | スパイク §1 | §11 |
+
 ---
 
 ## 1. 境界：どこで処理するか
@@ -66,8 +76,8 @@
 ### 2.1 認証・実装規約
 
 - セッションは Better Auth の Cookie（HttpOnly・Secure）。各 Route Handler は最初に `auth.api.getSession({ headers })` でセッションを確かめ、なければ 401 `AUTH_REQUIRED`。
-- 次に `withTenantTx(session.user.id, ...)` で所属を引き直す。有効な所属がなければ業務クエリを実行せず 403 `MEMBERSHIP_INACTIVE`（D-047。DATABASE.md §4.2）。**利用者 ID とテナント ID はクライアントから受け取らない**。
-- DB の接続は、業務の Route Handler は `app_user`（`withTenantTx`）、`/api/auth/*` は Better Auth 用の `auth_user`（D-045。DATABASE.md §4.1）。
+- 次に `withTenantTx(session.user.id, fn)` で所属を引き直す（引数は利用者 ID と処理だけ。テナントは同じトランザクション内で有効な所属から引く。D-054）。有効な所属がなければ業務クエリを実行せず 403 `MEMBERSHIP_INACTIVE`（D-047。DATABASE.md §4.2）。**利用者 ID とテナント ID はクライアントから受け取らない**。スパイクは `withTenantTx(userId, tenantId, fn)` の3引数で検証したが、本実装は D-054 の2引数とする。
+- DB の接続は、業務の Route Handler は `app_user`（`withTenantTx`）、`/api/auth/*` は Better Auth 用の `auth_user`（D-045。DATABASE.md §4.1）。Better Auth は `auth_user` の node-postgres プールを内蔵のアダプタで使い、業務の Drizzle とは分ける（D-055）。
 - 状態を変える要求（POST・PUT・PATCH・DELETE）は、`Origin` ヘッダが自アプリのものであることを確かめ、本文は JSON だけを受け付ける（Cookie 認証の CSRF 対策。属性と方式の詳細は Agent 09）。
 - `export const runtime = 'nodejs'`、`export const dynamic = 'force-dynamic'`、応答に `Cache-Control: no-store`。
 - Vercel Functions のリージョンは sin1（Neon と同じシンガポール。ARCHITECTURE.md §2）。
@@ -120,6 +130,8 @@ W＝作業員、F＝職長、A＝管理者。「担当」は `site_members` に�
 
 メール送信サービスはユーザー判断待ち（D-041-4）のため、MVP では**メールを送らない**。招待 URL・招待QR は管理者・職長の画面に表示し、本人に直接渡す。招待の利用はホーム画面に追加したアプリの中で行う（iOS では Safari とホーム画面のアプリで Cookie・保存データが共有されないため。SCREENS.md §3.5）。
 
+**ログイン前の独自エンドポイント（§3.2〜§3.6）の CSRF 対策（D-055）**：Better Auth 全体の Origin の確認は Cookie 付きの要求だけが対象で、Cookie を持たないログイン前の独自エンドポイントには効かない。各エンドポイントの定義に **`use: [formCsrfMiddleware]`**（標準の `/sign-in/email` と同じ）を付ける。付けないと別オリジンからの POST を通す（スパイク B8 の対照テストで確認）。別オリジンからの POST は 403（Better Auth の `INVALID_ORIGIN`）になる。Better Auth は `NODE_ENV=test` のとき Origin の確認を省くため、テストでは `advanced.disableOriginCheck: false` を明示する（SECURITY.md §11、TEST_PLAN.md CSRF-01）。
+
 ### 3.1 Better Auth の標準エンドポイント
 
 | エンドポイント | 用途 | 備考 |
@@ -142,7 +154,7 @@ W＝作業員、F＝職長、A＝管理者。「担当」は `site_members` に�
 ### 3.3 POST /api/auth/staff-invite/accept — パスワードの設定（アカウント作成・再設定）
 
 - 入力：`{ "token": "...", "password": "..." }`
-- 処理：DATABASE.md §8.3。招待の検証、アカウントの作成またはパスワードの置き換え（再設定のときは全セッションを失効）、招待の使用済み化、監査ログを1つのトランザクションでコミットしてから、セッションを発行して Cookie に設定する。
+- 処理：DATABASE.md §8.3。パスワードは `ctx.context.password.hash`（Better Auth の設定どおりのハッシュ。既定は scrypt）でハッシュしてから DB 関数に渡す。招待の検証、アカウントの作成（`auth_accounts` は `provider_id='credential'`・`account_id=user_id`・`updated_at` を入れる）またはパスワードの置き換え（再設定のときは全セッションを失効）、招待の使用済み化、監査ログを1つのトランザクションでコミットしてから、セッションを発行して Cookie に設定する。作成したアカウントで標準の `/sign-in/email` が通ることをスパイク B5 で確認した（ローカル）。
 - 出力 200：`{ "status": "succeeded", "member": { "id", "display_name", "role" }, "tenant": { "id", "name" } }`
 - エラー：404 `INVITE_INVALID`、422 `PASSWORD_WEAK`（最小12文字【初期案】など）、409 `STAFF_EMAIL_TAKEN`（そのメールアドレスが別のアカウントで使われている）、429 `AUTH_RATE_LIMITED`、503 `AUTH_UNAVAILABLE`
 
@@ -272,7 +284,8 @@ W＝作業員、F＝職長、A＝管理者。「担当」は `site_members` に�
 | `POST /api/members/{id}/pin-unlock` | 対象の作業員の担当現場の F、A | PIN のロックを解除し、失敗回数を0にする（DB 関数 `private.unlock_pin`） | `auth.pin_unlocked` |
 | `POST /api/devices/{id}/revoke` | 本人、対象の作業員の担当現場の F（D-049）、A | 登録済み端末を取り消す（その端末から PIN ログインできなくなる）。同じトランザクションで `private.revoke_user_sessions` を呼び、その人のセッションも失効させる | `device.revoked`、`auth.sessions_revoked` |
 
-- エラー：403 `FORBIDDEN`（担当外の作業員、職長・管理者の端末を F が扱おうとした）、404 `NOT_FOUND`。取消済みの端末への取消は何もせず成功を返す。
+- エラー：403 `FORBIDDEN`（担当外の作業員、職長・管理者の端末を F が扱おうとした）、404 `NOT_FOUND`（他社の人・端末の ID を含む。見えないものと同じ扱い）。取消済みの端末への取消は何もせず成功を返す。
+- DB 関数 `private.unlock_pin`・`private.revoke_user_sessions` は RLS の外で動く（D-052）ため、関数の中で `can_manage_worker` により「対象が自社の人か」を確かめ、満たさなければ `TARGET_NOT_FOUND` を返す（管理者の分岐にも効く。T0-16。DATABASE.md §4.3・§8.8）。サービス層はこれを 404 `NOT_FOUND` に変換する。
 - オンラインだけの操作（送信キューに入れない）。
 
 ### 4.6 現場と担当
@@ -1074,11 +1087,11 @@ payload：
 
 | # | 内容 | 時期 |
 |---|---|---|
-| A-V1 | Better Auth の独自プラグインでのセッション発行・Cookie の設定と、標準エンドポイントのエラー形式（DATABASE.md V-1） | Phase 0 スパイク |
-| A-V2 | iOS のホーム画面アプリでの Cookie セッションの維持（DATABASE.md V-2、D-041-9） | Phase 0 スパイク（実機） |
+| A-V1 | Better Auth の独自プラグインでのセッション発行・Cookie の設定と、標準エンドポイントのエラー形式（DATABASE.md V-1） | Phase 0 スパイク：セッション発行・Cookie の設定は**ローカルで成立**（Next.js を使わず `toNextJsHandler` の `GET`・`POST` を直接呼んだ）。Next.js のサーバ上・ブラウザ、標準エンドポイントのエラー形式の画面への変換は未検証 |
+| A-V2 | iOS のホーム画面アプリでの Cookie セッションの維持（DATABASE.md V-2、D-041-9） | Phase 0 スパイク（実機）：**未検証**。Phase 1 着手の条件（TASKS.md） |
 | A-V3 | Blob の署名付きアップロード URL の発行方式、上書き不可のパスへの再送のエラーの形、iOS からの PUT（DATABASE.md V-8） | Phase 2 |
 | A-V4 | `ON CONFLICT DO NOTHING` と RLS の組み合わせ（DATABASE.md V-7） | Phase 2 |
-| A-V5 | `withTenantTx` の文脈が並行リクエストに漏れないこと（DATABASE.md V-5） | Phase 1 |
+| A-V5 | `withTenantTx` の文脈が並行リクエストに漏れないこと（DATABASE.md V-5） | node-postgres のプールでは**ローカルで成立**（スパイク A2）。**Neon のプーラー経由は未検証**で、Phase 1 着手前に確認 |
 | A-V6 | PDF 生成と日本語フォント、Vercel の関数サイズ・実行時間（§7.2） | Phase 3 |
 | A-V7 | AI の構造化出力の初回遅延とタイムアウト15秒の妥当性（§9.6、§9.8） | Phase 4 |
 | A-V8 | 同期 API の1回の件数（20件）と実行時間の上限の釣り合い（§8.1） | Phase 2 |

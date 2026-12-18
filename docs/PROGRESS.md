@@ -54,3 +54,10 @@
 **ユーザー判断**：DB 基盤を Neon ＋ Better Auth ＋ Vercel Blob に変更（D-041）。Vercel Pro は契約済み。
 
 **未実施**：コード・テストは一切なし。v0.2 の最終レビュー（Agent 03・12）は実施中。技術スパイクは Neon の開発用 DB が必要。
+
+## 2026-12-18 雛形・CI と技術スパイク②③
+
+- PR #1（設計書 v0.2）、PR #2（Next.js 雛形と CI）をユーザーがマージ。PR #2 の GitHub Actions は lint・型・単体テスト・ビルド・E2E（Playwright）すべて成功
+- 技術スパイク②③（Agent 04・07 兼務、サブエージェント）：ローカルの PostgreSQL 16 で、テナント分離（`app_user`＋セッション変数の RLS、`withTenantTx`）と作業員の端末登録＋PIN ログイン（Better Auth 独自プラグイン）を自動テスト54件で検証し、すべて成功。結果は docs/spikes/SPIKE_AUTH_RLS.md
+- PM 判断 D-052〜D-056（FORCE RLS を付けない構成など）を設計書 v0.3 に反映（Agent 04）
+- **未実施**：Neon 実環境での確認（この作業環境から Neon に接続できない）、iOS 実機での確認、スパイクコードのセキュリティレビュー（Agent 09）とコードレビュー（Agent 12）。スパイクのテストは CI には含めていない（PostgreSQL が必要）
