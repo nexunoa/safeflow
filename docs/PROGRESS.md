@@ -38,3 +38,19 @@
 **ユーザー回答**：現場ヒアリングの機会なし（D-009）、GitHub は公開リポジトリ（D-010）。
 
 **未実施**：コード・テストは一切なし。Agent 03 による設計書の安全性レビュー、Agent 12 による相互整合チェックは未実施。リポジトリはこの環境から作成できず、ユーザーの作成待ち。
+
+## 2026-12-18 Phase 0 レビューと Neon への変更
+
+**目的**：設計書のレビュー指摘の解消と、DB 基盤の変更（ユーザー承認）
+
+**担当エージェント（いずれも実際にサブエージェントとして起動）**
+- Agent 03：安全性レビュー（重大2件・中10件）
+- Agent 12：相互整合チェック（ブロッカー4件）
+- Agent 04：Neon 構成の比較評価、ARCHITECTURE / DATABASE / API の v0.2、文書間の整合修正
+- Agent 05：DESIGN_SYSTEM / SCREENS の v0.2
+- Agent 09・10（兼務）：SECURITY / TEST_PLAN の v0.2
+- PM：DECISIONS D-028〜D-049、SAFETY / REQUIREMENTS / TASKS / ROADMAP の更新
+
+**ユーザー判断**：DB 基盤を Neon ＋ Better Auth ＋ Vercel Blob に変更（D-041）。Vercel Pro は契約済み。
+
+**未実施**：コード・テストは一切なし。v0.2 の最終レビュー（Agent 03・12）は実施中。技術スパイクは Neon の開発用 DB が必要。
