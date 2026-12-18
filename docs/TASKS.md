@@ -14,8 +14,8 @@
 | T0-05 | セキュリティ方針（SECURITY.md） | Agent 09 | ✓ | |
 | T0-06 | テスト計画（TEST_PLAN.md） | Agent 10 | ✓ | |
 | T0-07 | 各エージェントの判断事項の整理 | PM | ✓ | DECISIONS D-011〜D-027 |
-| T0-08 | 公開 GitHub リポジトリの作成 | ユーザー | ⏸ | この環境からは作成できないため、ユーザーが作成 |
-| T0-09 | ドキュメント一式の初回コミット | Agent 11 | ○ | T0-08 の後 |
+| T0-08 | 公開 GitHub リポジトリの作成 | ユーザー | ✓ | nexunoa/safeflow |
+| T0-09 | ドキュメント一式の初回コミット | Agent 11 | ✓ | main 60a285a |
 | T0-10 | 設計書の安全性レビュー（禁止文言、確定＝作業開始許可でないこと、緊急情報） | Agent 03 | ○ | T0-09 と並行可 |
 | T0-11 | プロジェクト雛形（Next.js / TypeScript / Tailwind / shadcn/ui / Vitest / Playwright）と CI | Agent 11 | ○ | T0-08 の後 |
 | T0-12 | **技術スパイク①** iOS ホーム画面アプリでの IndexedDB 保存・永続化・outbox 送信 | Agent 04 / 06 | ○ | 実機確認が必要 |
