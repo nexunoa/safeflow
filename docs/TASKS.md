@@ -19,11 +19,20 @@
 | T0-10 | 設計書の安全性レビュー（禁止文言、確定＝作業開始許可でないこと、緊急情報） | Agent 03 | ✓ | 指摘は D-028〜D-040 で対応 |
 | T0-10b | 設計書の相互整合チェック | Agent 12 | ✓ | 同上 |
 | T0-10c | DB 基盤の比較と Neon への変更（ユーザー承認）、設計書 v0.2 | Agent 04/05/09/10 | ✓ | D-041〜D-049 |
-| T0-10d | v0.2 の最終レビュー（安全性・整合） | Agent 03 / 12 | ✱ | |
+| T0-10d | v0.2 の最終レビュー（安全性・整合） | Agent 03 / 12 | ✓ | 前回指摘22件中20件解消、残り2件は D-051 で修正。PR 取り込み可。Phase 1 は下記 T0-15〜17 と スパイク②③の結果が条件 |
 | T0-11 | プロジェクト雛形（Next.js / TypeScript / Tailwind / shadcn/ui / Vitest / Playwright）と CI | Agent 11 | ○ | T0-08 の後 |
 | T0-12 | **技術スパイク①** iOS ホーム画面アプリでの IndexedDB 保存・永続化・outbox 送信 | Agent 04 / 06 | ○ | 実機確認が必要 |
 | T0-13 | **技術スパイク②** 招待QR＋登録済み端末＋PIN による作業員ログイン（Better Auth 独自プラグイン）、iOS ホーム画面アプリでの Cookie セッション維持 | Agent 04 / 07 | ○ | Neon の開発用 DB（無料プラン、Vercel Marketplace 経由）が必要 |
 | T0-14 | Neon の `app_user` ロール・RLS・withTenantTx の検証（スパイク③） | Agent 04 / 09 | ○ | |
+
+### 最終レビューで残った課題（Phase 1 着手前に解消）
+
+| ID | タスク | 担当 | 状態 | 備考 |
+|---|---|---|---|---|
+| T0-15 | SECURITY DEFINER 関数の所有者と FORCE RLS の要否を決め、SECURITY §3.4.2・DATABASE §4.1／§5.2・TEST_PLAN RLS-01 をそろえる（所有者に BYPASSRLS があると FORCE が効かない） | Agent 04 / 09 | ○ | T0-14 のスパイクで確認 |
+| T0-16 | unlock_pin・revoke_user_sessions の管理者の分岐に「対象が自社の人か」の条件を追加し、RLS-09 に列挙（DATABASE §4.3・§8.8） | Agent 04 / 10 | ○ | |
+| T0-17 | Neon 連携がアプリ環境に自動で入れる所有者ロールの接続文字列を外す手順を確定（ARCHITECTURE §2.2、SECURITY §9.3） | Agent 11 / 09 | ○ | T0-14 で確認 |
+| T0-18 | 軽微な修正：PDF 出力を POST に（API §7.2）、利用者交代・担当外れ時の端末の緊急情報は新しい情報の取得成功後に置き換え（SECURITY §4.2、SCREENS §6.3）、ログアウトの入口・「新しい版あり」・緊急連絡先未登録の表示（SCREENS WK-01・FM-01・§4.4）、ヒヤリハット区分の例 | Agent 04 / 05 | ○ | |
 
 ## Phase 1 KY の中核（Phase 0 完了後に詳細化）
 
