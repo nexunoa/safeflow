@@ -87,3 +87,20 @@
 | D-049 | 職長は担当現場の作業員の端末登録を解除し、招待を再発行できる（D-011） | SCREENS／API |
 | D-050 | 整合修正で置いた初期値を採用する：画面ロック中も個人の携帯番号を表示（ログアウト時に削除、D-029）、共有端末モード用の社内名簿は端末に保存しログアウト時に削除、セッション期限7日、PIN の試行は IP ごとに60秒10回まで、管理者も共有端末モードでは端末内 PIN を使う。いずれもパイロットで見直す | 整合修正（Agent 04） |
 | D-051 | DESIGN_SYSTEM.md の禁止表現は AI の出力にも適用し、含む提案は表示せずに破棄・記録する。「確定済み」の表示（職長ホーム、管理者ダッシュボード）の近くにも「作業開始の許可ではありません」を出す | 最終レビュー④⑤ |
+
+## 技術スパイク②③の結果による PM 判断（2026-12-18。docs/spikes/SPIKE_AUTH_RLS.md）
+
+| ID | 決定事項 | 根拠 |
+|---|---|---|
+| D-052 | 業務テーブルと SECURITY DEFINER 関数はマイグレーション用の所有者ロールが所有し、RLS は ENABLE のみで **FORCE は付けない**。SECURITY DEFINER 関数は RLS の外で動く前提で、関数内のテナント・対象の絞り込みを必須にする。所有者での誤接続は起動時の接続ロール確認（SEC-06）と、所有者の接続文字列を実行環境に置かないこと（T0-17）で防ぐ | スパイク A3（FORCE は所有者の BYPASSRLS の有無で「関数が0件」か「無効」になる） |
+| D-053 | 関数の EXECUTE は PUBLIC から取り消す（スキーマを指定しない `ALTER DEFAULT PRIVILEGES … REVOKE EXECUTE ON FUNCTIONS FROM PUBLIC` ＋ `REVOKE EXECUTE ON ALL FUNCTIONS IN SCHEMA private FROM PUBLIC`） | スパイク §3-1 |
+| D-054 | `withTenantTx(userId, fn)` とし、テナントは同じトランザクション内で有効な所属から引く（クライアントからテナントを受け取らない） | スパイク §3-6、1人1社の前提 |
+| D-055 | Better Auth は業務用の Drizzle とは別の接続（`auth_user` ロールの node-postgres プール、内蔵アダプタ）で動かす。ログイン前の独自エンドポイントには `formCsrfMiddleware` を付ける | スパイク §3-4、§3-8 |
+| D-056 | 列単位の権限を使う表は、Drizzle で許可した列だけの書き込み用・読み取り用の定義を別に持つ | スパイク §3-2 |
+
+## Neon 実環境の確認による PM 判断（2026-12-20。docs/spikes/SPIKE_NEON.md）
+
+| ID | 決定事項 | 根拠 |
+|---|---|---|
+| D-057 | アプリの実行環境（Vercel の Functions）には `app_user`・`auth_user` の接続文字列（`DATABASE_URL_APP`・`DATABASE_URL_AUTH`。Sensitive 型）だけを置く。Vercel の Neon 連携が入れる所有者ロールの接続文字列（`DATABASE_URL` など）は、Phase 1 で `app_user`・`auth_user` を作って2つの変数を設定したあと、safeflow プロジェクトと Neon の接続を外して実行環境から除く（ユーザーの操作）。所有者の接続文字列は CI のシークレットと担当者の手元だけに置く。Preview は共通の開発用ブランチを使い、デプロイごとの Neon ブランチの自動作成は使わない。それまでの間、Production は DB を使わない（仮ページのみ） | SPIKE_NEON C1：連携の `DATABASE_URL`・`DATABASE_URL_UNPOOLED` はどちらも `neondb_owner`（BYPASSRLS あり）。D-052 で FORCE に頼らないため、所有者での誤接続への備えとして必要（T0-17） |
+| D-058 | DB のテスト（CI・ローカル）は Neon と同じ PostgreSQL 18 で行う。Phase 1 の CI 整備で PostgreSQL 18 を使い、スパイク A1〜A4 を通し直す（T0-19） | SPIKE_NEON C1：Neon は 18.7。スパイク②③は 16 で確かめた |

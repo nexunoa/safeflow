@@ -1,9 +1,9 @@
 # SECURITY.md — セキュリティ方針（案）
 
-- 版：**v0.2（2026-12-18、Neon 構成）**。v0.1（Phase 0 ドラフト、Supabase 前提）を改訂。作成：Agent 09 / Agent 10
-- 状態：**方針のみ。実装・環境構築・テストは未実施**。1つのサブエージェントが Agent 09（セキュリティ）と Agent 10（QA）を兼務して作成した
-- 前提資料：DECISIONS.md（D-001〜D-049。**D-041 の「構成方針」1〜9 を前提**とし、D-028〜D-049 を他文書より優先。D-027 は廃止）、DB_PLATFORM_EVALUATION.md、SAFETY.md v0.1、REQUIREMENTS.md v0.2
-- 名称：テーブル名・列名・ロール名・関数名は DATABASE.md v0.2、エンドポイント名・エラーコードは API.md v0.2 に合わせた（Agent 04 による文書間の整合で修正）。PIN の桁数・失敗回数の上限・画面ロックの時間は本書を正とする
+- 版：**v0.3（2026-12-18、スパイク反映）**。技術スパイク②③の結果（docs/spikes/SPIKE_AUTH_RLS.md）と PM 判断 D-052〜D-056 を Agent 04 が反映した（変更点は §0.1。**Agent 09 の確認は未実施**）。v0.2（Neon 構成）は v0.1（Phase 0 ドラフト、Supabase 前提）を Agent 09 / Agent 10 が改訂したもの
+- 状態：**方針のみ。本実装・Neon 環境の構築は未実施**。ロール・RLS・認証の一部はスパイクの使い捨てのコードで、ローカルの PostgreSQL 16 に対して確かめた（Neon・Next.js のサーバ上・iOS 実機では未確認）。v0.2 は1つのサブエージェントが Agent 09（セキュリティ）と Agent 10（QA）を兼務して作成した
+- 前提資料：DECISIONS.md（D-001〜D-056。**D-041 の「構成方針」1〜9 を前提**とし、D-028〜D-056 を他文書より優先。D-027 は廃止）、DB_PLATFORM_EVALUATION.md、SAFETY.md v0.1、REQUIREMENTS.md v0.2、docs/spikes/SPIKE_AUTH_RLS.md
+- 名称：テーブル名・列名・ロール名・関数名は DATABASE.md v0.3、エンドポイント名・エラーコードは API.md v0.3 に合わせた（Agent 04 による文書間の整合で修正）。PIN の桁数・失敗回数の上限・画面ロックの時間は本書を正とする
 - 表記：【要確認】＝専門家・法務・現場・他担当に確認が必要、【要検証】＝技術的に試して確かめる、【要判断】＝PM／ユーザーの判断が必要、【初期案】＝根拠のある仮の値。決定済みの事項は DECISIONS の ID（例：D-032）で示す
 - 本書はセキュリティ認証や法令適合性の確認を代替しない
 
@@ -20,6 +20,17 @@
 | 写真・署名 | Supabase Storage ＋ Storage RLS | Vercel Blob の非公開ストア＋サーバで権限確認後の署名付きURL（D-041-5） |
 | AI 提案の保存 | D-027（secret key で保存） | **D-027 は廃止**。クライアント向けの項目作成 API は `source='ai'` を受け付けない（D-041-7） |
 | 新しい論点 | — | CSRF（Cookie セッションのため）、環境の取り違え（Preview と本番）、国外（シンガポール）保存 |
+
+### 0.1 v0.2 からの変更（v0.3：技術スパイク②③の反映）
+
+| 変更 | 根拠 | 該当 |
+|---|---|---|
+| 業務テーブルの FORCE（【初期案】）を取りやめ、ENABLE のみにする。SECURITY DEFINER 関数は RLS の外で動く前提で関数内の絞り込みを必須にする。所有者での誤接続は SEC-06 と T0-17 で防ぐ | D-052（スパイク A3） | §3.4.2、§3.4.3、§3.4.5、§9.2、§12 |
+| 関数の EXECUTE を PUBLIC から取り消す方法を明記（スキーマを指定しない `ALTER DEFAULT PRIVILEGES` ＋ `REVOKE … ON ALL FUNCTIONS IN SCHEMA private`） | D-053（スパイク §3-1） | §3.4.3、§12 |
+| `withTenantTx` は利用者 ID だけを受け取り、テナント・ロールは所属から引く | D-054 | §3.4.4 |
+| Better Auth は `auth_user` の node-postgres プールを内蔵のアダプタで使う。ログイン前の独自エンドポイントに `formCsrfMiddleware`、テストでは Origin の確認を明示的に有効にする | D-055（スパイク §3-4、§3-8） | §3.4.2、§11 |
+| `unlock_pin`・`revoke_user_sessions` は対象が自社の人であることを確かめる（管理者の分岐を含む） | T0-16、D-052（スパイク A4） | §9.2 |
+| 作業員のセッション発行（独自プラグイン）と PIN のロックの結果を反映 | スパイク B6・B7、§3-7 | §3.3.1 |
 
 ## 1. 目的と範囲
 
@@ -91,8 +102,8 @@
 - 理由：NIST SP 800-63B-4 は、端末に結びついた認証を解除するための秘密（activation secret）なら、6桁程度の数字の PIN と連続失敗10回までの制限を認めている。端末に結びつけると、総当たりと「わざと失敗させてロックする妨害」の両方を防ぎやすい
 - 桁数：6桁以上。`000000`・`123456` のような単純な並びは拒否する【初期案】
 - 保存：サーバ（Node.js の `crypto.scrypt`）で計算したソルト付きハッシュだけを `pin_credentials.pin_hash` に保存する。PIN の平文を DB に渡さない（SQL のログに残る経路を作らない）。照合はサーバだけで行う（DATABASE.md §3.13）
-- 連続失敗：1人（`pin_credentials`）ごとに連続10回でロック【初期案】。解除は担当現場の職長または管理者が行い、監査ログに残す
-- セッションの発行：独自プラグインは Better Auth の内部のセッション作成の仕組みを使い、通常のログインと同じ Cookie の属性（§4.1）にする。独自に Cookie を組み立てない【要検証：Agent 04/07 のスパイク T0-13】
+- 連続失敗：1人（`pin_credentials`）ごとに連続10回でロック【初期案】。有効な端末は1人1台のため、結果は端末単位のロックと同じ（1人で複数の端末を認める場合は決め直す。DATABASE.md §8.5、スパイク §3-7）。解除は担当現場の職長または管理者が行い、監査ログに残す。失敗の記録がコミットされ、10回目で 423 になることはスパイク B7 でローカルに確認した
+- セッションの発行：独自プラグインは Better Auth の内部のセッション作成の仕組み（`internalAdapter.createSession` と `setSessionCookie`）を使い、通常のログインと同じ Cookie の属性（§4.1）にする。独自に Cookie を組み立てない。スパイク B6 でローカルに成立（Cookie は `HttpOnly; SameSite=Lax; Max-Age=604800`、https では `__Secure-` 接頭辞と `Secure`）。**Next.js のサーバ上・iOS のホーム画面アプリでの維持は未検証**（T0-13 の残り）
 - 端末の秘密値は IndexedDB に置くため、XSS で読み取られるおそれがある。PIN がなければ使えないが、CSP（§11）を必須にする
 - iOS で端末内のデータが消えた場合・機種変更の場合は、担当現場の職長か管理者が個人招待を再発行して登録し直す（D-011、D-049）。再登録すると古い端末の登録を取り消し、その人の全セッションを失効させる（セッションは端末に結びつけず、人単位で消す。DATABASE.md §8.4）。端末の登録解除（紛失時）でも、その人の全セッションを失効させる（DATABASE.md §8.8）
 - 欠点：端末を替えるたびに職長の手間がかかる。パイロットで運用が回るか確認する
@@ -128,12 +139,15 @@
 
 | ロール | 用途 | 条件 |
 |---|---|---|
-| 所有者ロール（マイグレーション用） | テーブル・関数の所有、DDL、マイグレーション | アプリの実行環境（Vercel の Functions）では使わない。マイグレーションは直接接続（プールを通さない）で CI か手動で実行。**RLS を回避できる前提で扱う**（テーブルの所有者は FORCE しない限り RLS の対象外。Neon のコンソール・API・統合で作られたロールは `neon_superuser` のメンバーになり、`neon_superuser` は BYPASSRLS 属性や全データの読み書き権限を持つ） |
+| 所有者ロール（マイグレーション用） | 業務テーブル・SECURITY DEFINER 関数の所有、DDL、マイグレーション（D-052） | アプリの実行環境（Vercel の Functions）では使わない。マイグレーションは直接接続（プールを通さない）で CI か手動で実行。**RLS を回避する前提で扱う**（業務テーブルに FORCE を付けないため、所有者は常に RLS の対象外。D-052。Neon のコンソール・API・統合で作られたロールは `neon_superuser` のメンバーになり、`neon_superuser` は BYPASSRLS 属性や全データの読み書き権限を持つ） |
 | `app_user` | アプリの実行時の接続（プール経由） | **SQL の `CREATE ROLE` で作る**（コンソール・API・CLI で作ると `neon_superuser` のメンバーになるため）。`NOSUPERUSER NOBYPASSRLS NOCREATEROLE NOCREATEDB`。テーブル・関数を所有しない。必要な表・列・関数への権限だけを個別に GRANT する。監査ログには UPDATE・DELETE・TRUNCATE を与えない |
-| `auth_user`（Better Auth 用） | Better Auth のテーブル（`auth_users`・`auth_sessions`・`auth_accounts`・`auth_verifications`・`auth_rate_limits`）と認証関数（`private.auth_*`）だけ | **`app_user` と分ける（D-045）**。これらの表は全テナントの利用者のメールやセッションを持ち、`tenant_id` がなく RLS の外にあるため、業務のクエリの不具合が認証情報に届かないようにする。増えるのは接続文字列（`DATABASE_URL_AUTH`）とプールが1つ程度。`app_user` には Better Auth の表の権限を与えず、`auth_user` には業務テーブルの権限を与えない。両方にまたがる処理（招待の利用、作業員の端末登録、PIN 照合、業務操作に伴うセッションの失効）は §9.2 の DB 関数で行う（DATABASE.md §4.1・§4.5） |
+| `auth_user`（Better Auth 用） | Better Auth のテーブル（`auth_users`・`auth_sessions`・`auth_accounts`・`auth_verifications`・`auth_rate_limits`）と認証関数（`private.auth_*`）だけ | **`app_user` と分ける（D-045）**。これらの表は全テナントの利用者のメールやセッションを持ち、`tenant_id` がなく RLS の外にあるため、業務のクエリの不具合が認証情報に届かないようにする。増えるのは接続文字列（`DATABASE_URL_AUTH`）とプールが1つ程度。`app_user` には Better Auth の表の権限を与えず、`auth_user` には業務テーブルの権限を与えない。両方にまたがる処理（招待の利用、作業員の端末登録、PIN 照合、業務操作に伴うセッションの失効）は §9.2 の DB 関数で行う（DATABASE.md §4.1・§4.5）。Better Auth には `auth_user` の node-postgres プールを渡し、内蔵のアダプタで使う。業務の Drizzle とスキーマ・接続を分ける（D-055） |
 
-- 業務テーブルには `ALTER TABLE … FORCE ROW LEVEL SECURITY` も設定し、所有者として誤って接続した場合にも RLS がかかるようにする【初期案】（BYPASSRLS を持つロールには効かないため、補助的な対策）
-- アプリは起動時（最初の接続時）に、業務のプールの `current_user` が `app_user`、認証のプールの `current_user` が `auth_user` であり、どちらも BYPASSRLS・スーパーユーザーでないことを確かめ、違えば DB 操作を拒否する（SEC-06）
+- **RLS の構成（D-052。v0.2 の「業務テーブルに FORCE も設定【初期案】」は取りやめ）**：業務テーブルと SECURITY DEFINER 関数はマイグレーション用の所有者ロールが所有する。業務テーブルは `ENABLE ROW LEVEL SECURITY` だけにし、**FORCE は付けない**。SECURITY DEFINER 関数は「RLS の外で動く」前提で書き、関数の中で `private.current_tenant_id()`／`private.my_member_id()` による絞り込みと「対象が自社か」の確認を必須にする（§3.4.3、§9.2）。`app_user`・`auth_user` は SQL で作った LOGIN・NOBYPASSRLS・NOSUPERUSER・非所有者のロールとする
+  - 理由（スパイク A3。ローカルの PostgreSQL 16 で確認）：FORCE の効果は所有者の BYPASSRLS の有無で分かれる。持たなければ関数の中から必要な行が0件になり（memberships に付けると補助関数が所属を引けず、正規の利用者も0件）、持てば FORCE が効かない。Neon の `neondb_owner` が BYPASSRLS を持つかは未確認だが、FORCE を付けなければどちらでも同じ動きになる。`app_user` はどの組み合わせでも自社の行だけを見て、FORCE を外す ALTER も `row_security=off` も権限エラーになった
+  - **所有者として誤って接続した場合への備えは FORCE ではなく**、次の2つで担保する：①起動時の接続ロールの確認（下記。SEC-06）②所有者の接続文字列をアプリの実行環境に置かない（§9.1・§9.3、T0-17。未着手）
+  - 不採用：「FORCE ＋ 所有者向けのテナント限定ポリシー」（関数の中でも他社の行が見えない多層防御）。全表へのポリシー追加、ログイン前の `private.auth_*` の扱い、所有者による運用・バックアップ（`row_security=off`）の失敗があり MVP には重い。Phase 1 以降で必要なら再評価する
+- アプリは起動時（最初の接続時）に、業務のプールの `current_user` が `app_user`、認証のプールの `current_user` が `auth_user` であり、どちらも BYPASSRLS・スーパーユーザーでないことを確かめ、違えば DB 操作を拒否する（SEC-06。D-052 で誤接続への主な備えになった。所有者の接続を拒否することはスパイク A1 でローカルに確認）
 
 #### 3.4.3 セッション変数と RLS
 
@@ -144,12 +158,13 @@
   - アプリ：`withTenantTx` は両方の値を設定できた後でなければ業務クエリを実行せず、エラーにする（401 `AUTH_REQUIRED` / 403 `MEMBERSHIP_INACTIVE`）
   - ラッパーを通さない呼び出しが「0件」として見逃されないよう、静的検査（WRAP-01）と実行時のテスト（WRAP-02）で防ぐ
 - ポリシーは「`tenant_id` がセッション変数と一致する」だけでなく、「`app.user_id` の利用者がそのテナントで有効な所属（`status = 'active'`）を持つ」ことも確かめる。アプリの不具合で `app.tenant_id` が誤っても、所属のないテナントは読めない。利用停止された人は、セッションが残っていても次のクエリから拒否される
-- SECURITY DEFINER 関数は所有者の権限で動くため、§9.2 の一覧で管理し、`SET search_path = ''`、名前のスキーマ修飾、関数内での呼び出し文脈（セッション変数・引数）の検証を必須にする。EXECUTE は必要なロールにだけ与え、PUBLIC から取り消す
+- SECURITY DEFINER 関数は所有者の権限で動き、**RLS の外で動く**（D-052）ため、§9.2 の一覧で管理し、`SET search_path = ''`、名前のスキーマ修飾、関数内での呼び出し文脈（セッション変数・引数）の検証と、対象が自社（`current_tenant_id()`）の行・人であることの確認を必須にする
+- EXECUTE は必要なロールにだけ与え、PUBLIC から取り消す（D-053）。関数の EXECUTE は既定で PUBLIC に付き、`ALTER DEFAULT PRIVILEGES IN SCHEMA private … REVOKE` では取り消せない（スキーマ単位の既定は全体の既定に追加されるだけ）。スパイクの最初の実行では `auth_user` が `confirm_ky_sheet` を実行できた。スキーマを指定しない `ALTER DEFAULT PRIVILEGES [FOR ROLE <所有者>] REVOKE EXECUTE ON FUNCTIONS FROM PUBLIC` と、マイグレーションの最後の `REVOKE EXECUTE ON ALL FUNCTIONS IN SCHEMA private FROM PUBLIC` の両方を使う（DATABASE.md §4.1。スパイク §3-1）
 - view は `security_invoker = true` で作る
 
 #### 3.4.4 アプリ側のテナント限定ラッパー（`withTenantTx`）
 
-- 業務データへのアクセスは**必ず `withTenantTx` を通す**。ラッパーは、検証済みのセッション情報（利用者 ID・テナント ID・ロール）を受け取り、トランザクションの開始、セッション変数の設定、終了をまとめて行う
+- 業務データへのアクセスは**必ず `withTenantTx` を通す**。ラッパーは `withTenantTx(userId, fn)` の形で、**検証済みのセッションの利用者 ID だけ**を受け取り、テナント・ロールは同じトランザクション内で有効な所属から引く（D-054。クライアントからテナントを受け取らない）。トランザクションの開始、セッション変数の設定、終了をまとめて行う（スパイクは `tenantId` も受け取る3引数で検証した。本実装は D-054 の2引数）
 - DB のプールや Drizzle の生の接続を、ラッパーを置くモジュールの外に公開しない。そのモジュールには `server-only` を import する。ESLint の import 制限と CI の検査で、ラッパー以外からの `pg`・Drizzle の接続の作成を失敗させる（WRAP-01）
 - ラッパーの中のクエリでも `tenant_id` の条件をアプリ側で付ける（RLS と二重にする）
 - バックグラウンド処理や定期処理も同じラッパーか、§9.2 の一覧にある特権経路だけを使う。「管理用に RLS を外した接続」を作らない
@@ -158,7 +173,7 @@
 #### 3.4.5 原則のまとめ
 
 1. 最終的な防御は DB の RLS（`app_user` ＋ セッション変数）。その手前に `withTenantTx`、さらに Route Handler / Server Action の中での認可を置く
-2. 全業務テーブルで RLS を有効にし（FORCE も推奨）、`tenant_id NOT NULL`、ポリシーは既定で拒否
+2. 全業務テーブルで RLS を有効にし（ENABLE のみ。FORCE は付けない。D-052）、`tenant_id NOT NULL`、ポリシーは既定で拒否。SECURITY DEFINER 関数は RLS の外で動くので、関数の中で絞り込む
 3. 所属とロールは `memberships` と現場の担当（`site_members`）を毎回 DB で参照する。Better Auth の利用者情報の項目（名前や追加項目）やセッション Cookie の内容を認可に使わない
 4. 確定処理は DB 関数（またはトランザクション）に限定し、確定済みシートと明細の更新・削除はトリガーで拒否する。管理者も例外にしない。修正は新しい版で行う
 5. **AI 提案の保存（D-041-7）**：クライアントから使う項目の作成・更新 API（`POST /api/sync` の `ky_draft.save`）は、`source='ai'` を指定した項目を `KY_VALIDATION` で拒否する。AI 提案（`ai_suggestions`）を保存するのは AI 用 API（`POST /api/ai/ky-suggestions`）だけ。採用は `ky_draft.save` で項目に `ai_suggestion_id` を付けて送り、サーバがそれが同じシートの AI 用 API が保存した提案であることを確かめてから `source='ai'` を付ける（API.md §8.3・§9.11）。DB でも、`source='ai'` の項目は `ai_suggestion_id` を必須にする（DATABASE.md §3.7）。採用後に文章を編集しても「AI提案」のラベルは残す（D-035）。D-027（secret key での保存）は廃止
@@ -362,12 +377,12 @@
 | 秘密（実行時に置かない） | 所有者ロールの接続文字列、Neon の API キー（CI でのブランチ作成用）、Vercel・GitHub のトークン | CI のシークレットと、担当者の手元だけ。Vercel の Functions の環境には置かないことを目標にする（§9.3 の注意） |
 
 - Next.js は `NEXT_PUBLIC_` 付きの変数をビルド時に JavaScript に埋め込みブラウザに配布する。秘密を読むモジュールには `server-only` を import し、`process.env` を読むのは DB・認証・Blob・AI の各モジュールだけにする
-- **アプリは Neon 統合が自動で入れる `DATABASE_URL` を使わない**。統合が入れる接続文字列は所有者側のロール（Preview では `neondb_owner` と明記されている）のため、RLS を通らないおそれがある。アプリは `app_user`・`auth_user` 用の別の変数だけを読み、起動時に接続ロールを確認する（§3.4.2、SEC-06）
+- **アプリは Neon 統合が自動で入れる `DATABASE_URL` を使わない**。統合が入れる接続文字列は所有者ロール `neondb_owner` で、BYPASSRLS を持ち RLS を素通りできる（2026-12-20 に Neon 実環境で確認。SPIKE_NEON.md C1）。実行環境から外す手順は D-057。アプリは `app_user`・`auth_user` 用の別の変数だけを読み、起動時に接続ロールを確認する（§3.4.2、SEC-06）
 - `BETTER_AUTH_SECRET` は Cookie の署名・暗号化に使う。漏えいするとセッションを偽造されるおそれがある。Better Auth は版付きの鍵（`BETTER_AUTH_SECRETS`）で、既存のセッションを壊さずに入れ替えられる
 
 ### 9.2 特権経路の一覧（v0.1 の「secret key の使用箇所」を置き換え）
 
-RLS を通らない、または `withTenantTx` を通らない処理は次だけとし、一覧をここで管理する。**追加・変更には Agent 09 のレビューを必須とする**。
+RLS を通らない、または `withTenantTx` を通らない処理は次だけとし、一覧をここで管理する。**追加・変更には Agent 09 のレビューを必須とする**。業務テーブルに FORCE を付けないため、表の SECURITY DEFINER 関数はすべて所有者の権限で RLS の外で動く（D-052）。各関数は「条件」の列の絞り込みを関数の中で行い、EXECUTE は「実行するロール」にだけ与えて PUBLIC から取り消す（D-053）。
 
 関数名・実行できるロールは DATABASE.md §4.5 と一致させる（SEC-04 でカタログと照合）。
 
@@ -375,9 +390,9 @@ RLS を通らない、または `withTenantTx` を通らない処理は次だけ
 |---|---|---|---|
 | 所有者ロールでの接続 | マイグレーション、運用者による会社（テナント）の作成・最初の管理者の作成、「法務確認済み」（`tenants.ai_legal_reviewed_at`）の記録 | 所有者 | CI か担当者の手元から直接接続。アプリの実行時には使わない。実行は記録に残す |
 | `private.auth_*`（招待の確認・利用、作業員の端末登録、PIN の照合とロック。ログイン前） | 招待値のハッシュで招待を探し期限・使用済み・取消を確認、名簿の利用者と Better Auth の利用者の結びつけ、PIN と端末の登録、PIN の失敗回数の更新とロック、試行の記録、監査ログ（1トランザクション） | `auth_user` | 招待に結びついた名簿の1行、または端末 ID から決まる1人だけを対象にする。返すのは画面に必要な最小限の項目だけ（会社名、本人の表示名）。失敗も記録してコミットしてから結果を返す |
-| `private.confirm_ky_sheet` | KY の確定 | `app_user` | 関数内で `app.user_id`・`app.tenant_id` から呼び出し者を決め、確定の条件を確かめる |
-| `private.unlock_pin` | PIN のロック解除 | `app_user` | 呼び出し者が `can_manage_worker`（担当現場の職長か管理者）を満たすこと |
-| `private.revoke_user_sessions` | 利用停止・端末の取消に伴うセッションの失効（`auth_sessions` の削除） | `app_user` | 呼び出し者が本人・管理者・`can_manage_worker` のいずれか。業務の更新と同じトランザクション |
+| `private.confirm_ky_sheet` | KY の確定 | `app_user` | 関数内で `app.user_id`・`app.tenant_id` から呼び出し者を決め、`tenant_id = current_tenant_id()` で絞り（他社のシート ID は見つからない扱い。スパイク A4）、確定の条件を確かめる |
+| `private.unlock_pin` | PIN のロック解除 | `app_user` | 呼び出し者が `can_manage_worker`（**対象が自社の人であること**を最初に確かめ、そのうえで担当現場の職長か管理者。T0-16）を満たすこと。満たさなければ `TARGET_NOT_FOUND` |
+| `private.revoke_user_sessions` | 利用停止・端末の取消に伴うセッションの失効（`auth_sessions` の削除） | `app_user` | 対象が本人か、`can_manage_worker`（管理者の分岐を含め、対象が自社の人であること。T0-16）を満たすこと。満たさなければ `TARGET_NOT_FOUND`。業務の更新と同じトランザクション |
 | `private.record_access_attempt`・`private.recent_failure_count` | 参加コードの試行の記録と集計 | `app_user` | 記録と件数の取得だけ |
 | RLS の補助関数・`private.write_audit` | 所属・ロールの判定、監査ログへの追記 | `app_user` | 補助関数は読み取りだけ。監査ログは追記だけで、操作者は `app.user_id` から決める |
 | Better Auth のテーブルへのアクセス | ログイン、セッションの作成・検証・失効 | `auth_user` | Better Auth のモジュールの中だけ。業務コードから直接触らない |
@@ -419,7 +434,9 @@ RLS を通らない、または `withTenantTx` を通らない処理は次だけ
 - セキュリティヘッダ：CSP（`script-src` を自サイトに限定、`frame-ancestors 'none'`）、`Referrer-Policy: strict-origin-when-cross-origin`、`Permissions-Policy: geolocation=(), microphone=()`。CSP は端末の秘密値（IndexedDB）を XSS から守るためにも必須
 - `dangerouslySetInnerHTML` を使わない。利用者の入力と AI 出力は常にテキストとして表示する
 - **CSRF**（Cookie セッションのため）
-  - Better Auth：要求の Origin を baseURL と `trustedOrigins` で確認し、Cookie のない初回ログインには Fetch Metadata を確認する。`disableCSRFCheck`・`disableOriginCheck` は**使わない**。`trustedOrigins` は本番のドメインだけにし、Preview のドメインは Preview の設定にだけ入れる（本番に `*.vercel.app` のような広いパターンを入れない）【初期案】
+  - Better Auth：要求の Origin を baseURL と `trustedOrigins` で確認し、Cookie のない初回ログインには Fetch Metadata を確認する。`disableCSRFCheck`・`disableOriginCheck` を true に**しない**。
+  - **ログイン前の独自エンドポイント**（端末登録・PIN ログイン・招待の確認と利用。API.md §3.2〜§3.6）：Better Auth 全体の Origin の確認は Cookie 付きの要求だけが対象で、Cookie を持たないこれらの入口には効かない。標準の `/sign-in/email` と同じく、各エンドポイントに `use: [formCsrfMiddleware]` を付ける（D-055）。付けない独自エンドポイントは別オリジンからの POST を通した（スパイク B8 の対照テスト。スパイク §3-4）
+  - **テスト**：Better Auth は `NODE_ENV=test` のとき Origin の確認を省くため、テストの設定では `advanced.disableOriginCheck: false` を明示し、本番と同じく確認させる（D-055。TEST_PLAN.md CSRF-01）。`trustedOrigins` は本番のドメインだけにし、Preview のドメインは Preview の設定にだけ入れる（本番に `*.vercel.app` のような広いパターンを入れない）【初期案】
   - **自前の Route Handler**（`POST /api/sync`、AI、アップロード用トークン、PDF など）は Better Auth の確認の対象外のため、状態を変えるものは POST などに限り、**Origin ヘッダが自サイトと一致することを確認**し、`Content-Type: application/json` 以外を拒否する。GET で状態を変えない
   - Server Action は POST だけで呼ばれ、Next.js が Origin と Host を比較して一致しない要求を拒否する。`serverActions.allowedOrigins` は広げない
 - Service Worker のキャッシュにはアプリ本体だけを入れ、利用者ごとのデータは IndexedDB に置く。認証が必要な応答（`/api/*`）を Service Worker でキャッシュしない
@@ -429,7 +446,7 @@ RLS を通らない、または `withTenantTx` を通らない処理は次だけ
 
 - 記録するセキュリティ事象：ログイン失敗、PIN ロック、招待の利用と失敗、端末の登録・取消、ロール変更、利用停止、AI 設定の変更、データの持ち出し
 - MVP では自動の通知は作らず、Phase 5 以降に管理者画面か週次の確認で見る【初期案】
-- v0.1 の「Supabase Security Advisor」の代わりに、**RLS の自己点検 SQL**（RLS が無効のテーブル、`app_user` の属性と所属、SECURITY DEFINER 関数の `search_path`、`security_invoker` でない view、`app_user` の監査ログへの権限）を CI のテストとして毎回実行し（RLS-01）、各 Phase の終わりとリリース前にも確認する
+- v0.1 の「Supabase Security Advisor」の代わりに、**RLS の自己点検 SQL**（RLS が無効のテーブル、FORCE が付いているテーブル（D-052 では付けない）、`app_user` の属性と所属、SECURITY DEFINER 関数の `search_path`、`private` の関数の PUBLIC の EXECUTE（D-053）、`security_invoker` でない view、`app_user` の監査ログへの権限）を CI のテストとして毎回実行し（RLS-01）、各 Phase の終わりとリリース前にも確認する
 - 個人データの漏えい・そのおそれがあるとき：①止める（鍵・セッションの失効、機能の停止）②影響範囲を調べる ③PM とユーザーに直ちに報告する ④個人情報保護委員会への報告と本人への通知の要否を判断する。報告対象は、要配慮個人情報を含む場合、不正の目的によるおそれがある場合、1,000人を超える場合などで、速報は発覚から3〜5日以内、確報は30日以内（不正の目的によるおそれがある場合は60日以内）とされている。顧客企業との役割分担は【要確認（法務）】
 
 ## 13. OWASP Top 10:2025 との対応
@@ -449,7 +466,7 @@ RLS を通らない、または `withTenantTx` を通らない処理は次だけ
 
 ## 14. 要確認・要判断事項
 
-決定済み（参照のみ）：PIN を登録済み端末に限定（D-011、D-040）、写真のサーバ側検査はパイロット前に再評価（D-013）、ハッシュチェーンは MVP に含めない・二要素認証は Phase 1（D-014）、F-10 を ON にする条件（D-015、D-035）、未送信時のログアウト（D-012、D-039）、権限マトリクス（D-028、D-032、D-046、D-049）、匿名報告は MVP に含めない（D-022）、体調の区分を外す（D-036）、緊急情報の端末保存（D-029）、AI 提案の保存方法（D-041-7。D-027 は廃止）、Better Auth 用ロールの分離（D-045）、セッション変数の未設定時の扱い（D-047）、事後記入・作業日前に確定の判定と受付時刻の併記（D-043、D-048）、写真の表示はサーバ経由が基本（DATABASE.md §10.4）。
+決定済み（参照のみ）：PIN を登録済み端末に限定（D-011、D-040）、写真のサーバ側検査はパイロット前に再評価（D-013）、ハッシュチェーンは MVP に含めない・二要素認証は Phase 1（D-014）、F-10 を ON にする条件（D-015、D-035）、未送信時のログアウト（D-012、D-039）、権限マトリクス（D-028、D-032、D-046、D-049）、匿名報告は MVP に含めない（D-022）、体調の区分を外す（D-036）、緊急情報の端末保存（D-029）、AI 提案の保存方法（D-041-7。D-027 は廃止）、Better Auth 用ロールの分離（D-045）、セッション変数の未設定時の扱い（D-047）、事後記入・作業日前に確定の判定と受付時刻の併記（D-043、D-048）、写真の表示はサーバ経由が基本（DATABASE.md §10.4）、RLS は ENABLE のみで FORCE なし・SECURITY DEFINER 関数は関数内で絞り込む（D-052）、関数の EXECUTE を PUBLIC から取り消す（D-053）、`withTenantTx(userId, fn)`（D-054）、Better Auth の接続とログイン前の独自エンドポイントの `formCsrfMiddleware`（D-055）、列単位の権限を使う表の Drizzle の定義（D-056）。
 
 | # | 事項 | 区分 | 判断者 |
 |---|---|---|---|
@@ -463,6 +480,7 @@ RLS を通らない、または `withTenantTx` を通らない処理は次だけ
 | 8 | 画面ロック・タイムアウトの時間、作業員の画面ロックの有無、共有端末の形態（職長のスマホか据え置きタブレットか） | 要判断・要確認 | PM（パイロットで調整） |
 | 9 | KY記録・確認記録・監査ログの保存期間、契約終了時の持ち出しと削除 | 要確認 | 専門家・法務（SAFETY.md §6） |
 | 10 | 漏えい時の顧客企業との役割分担 | 要確認 | 法務 |
+| 11 | Neon 実環境での確認（Phase 1 着手の条件。TASKS.md）：`neondb_owner` の属性と `neon_superuser` への所属、SQL で作った `app_user`・`auth_user` が `neon_superuser` に属さないこと、スキーマを指定しない `ALTER DEFAULT PRIVILEGES` が効くこと、プーラー経由の `set_config` と並行要求（RLS-08）、連携が入れる `DATABASE_URL` のロールとアプリの実行環境からの除外（T0-17）、ブランチへのロールと権限の複製（スパイク §6） | **ブランチへの複製以外は確認済み**（2026-12-20、SPIKE_NEON.md）。除外の手順は D-057、ブランチへの複製は T0-19 | Agent 04・09・11 |
 
 ## 15. 出典（2026-12-18 確認）
 

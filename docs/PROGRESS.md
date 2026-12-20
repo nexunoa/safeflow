@@ -54,3 +54,32 @@
 **ユーザー判断**：DB 基盤を Neon ＋ Better Auth ＋ Vercel Blob に変更（D-041）。Vercel Pro は契約済み。
 
 **未実施**：コード・テストは一切なし。v0.2 の最終レビュー（Agent 03・12）は実施中。技術スパイクは Neon の開発用 DB が必要。
+
+## 2026-12-18 雛形・CI と技術スパイク②③
+
+- PR #1（設計書 v0.2）、PR #2（Next.js 雛形と CI）をユーザーがマージ。PR #2 の GitHub Actions は lint・型・単体テスト・ビルド・E2E（Playwright）すべて成功
+- 技術スパイク②③（Agent 04・07 兼務、サブエージェント）：ローカルの PostgreSQL 16 で、テナント分離（`app_user`＋セッション変数の RLS、`withTenantTx`）と作業員の端末登録＋PIN ログイン（Better Auth 独自プラグイン）を自動テスト54件で検証し、すべて成功。結果は docs/spikes/SPIKE_AUTH_RLS.md
+- PM 判断 D-052〜D-056（FORCE RLS を付けない構成など）を設計書 v0.3 に反映（Agent 04）
+- **未実施**：Neon 実環境での確認（この作業環境から Neon に接続できない）、iOS 実機での確認、スパイクコードのセキュリティレビュー（Agent 09）とコードレビュー（Agent 12）。スパイクのテストは CI には含めていない（PostgreSQL が必要）
+
+## 2026-12-20 Neon 実環境の確認（T0-14 の残り、T0-17）
+
+**目的**：ローカルでしか確かめていなかったテナント分離の前提を、Neon の実環境で確かめる
+
+**担当**
+- PM（メインセッション）：Agent 04・09・11 の役割で、確認用のコードと記録を作成。**サブエージェントは使っていない**
+- Agent 12（サブエージェント、2回）：確認用コードのレビュー。1回目の必須2点、2回目の必須1点を修正。最後の修正は PM が手元の PostgreSQL ＋ PgBouncer で動作を確かめた（Agent 12 による3回目のレビューはしていない）
+
+**準備**：Vercel のプロジェクト `safeflow`（GitHub 連携、全デプロイを Vercel のログインで保護、関数は sin1）を作成。ユーザーが Neon を Vercel のプロジェクトに接続（Preview と Production。Development は未接続）
+
+**結果**（docs/spikes/SPIKE_NEON.md）
+- 連携の `DATABASE_URL` は所有者ロール `neondb_owner`（BYPASSRLS あり）→ D-057（Phase 1 で連携の接続を外す）
+- SQL で作った NOBYPASSRLS ロール、RLS、既定権限の取り消し、プーラー経由の `set_config(…, true)` の並行40件、SQL で作った LOGIN ロールのプーラー接続：すべて成立
+- Neon は PostgreSQL 18.7 → D-058。サーバーの TimeZone は GMT。Neon Auth が有効（使わないため、パイロット前に無効化）
+- DB に残したものなし（ROLLBACK と削除を確認）
+
+**変更ファイル**：docs/spikes/SPIKE_NEON.md（新規）、spikes/neon-check/（新規）、package.json（`pg` を dependencies へ）、docs/DECISIONS・TASKS・SECURITY・DATABASE・ARCHITECTURE・TEST_PLAN・spikes/SPIKE_AUTH_RLS・PROGRESS、CHANGELOG.md
+
+**テスト**：lint・型チェック・単体テスト・ビルドは成功。確認用コードは自動テストに含めていない（Neon が必要）
+
+**未実施**：Neon のブランチへのロールの複製（V-4、T0-19）、Neon Auth の無効化、コンピュート停止からの起動時間、スパイク A1〜A4 の PostgreSQL 18 での再実行（T0-19）、iOS 実機での確認（T0-12・T0-13）

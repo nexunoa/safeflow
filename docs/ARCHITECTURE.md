@@ -1,9 +1,9 @@
 # ARCHITECTURE.md — 技術設計（概略）
 
-- 版：v0.2（2026-12-18、Neon 構成）。v0.1 の Supabase 構成を、D-041（ユーザー承認）により **Neon ＋ Better Auth ＋ Vercel Blob** に変更した
-- 作成：Agent 04（アーキテクト）。状態：**設計のみ。未実装・環境未構築・未テスト**
+- 版：**v0.3（2026-12-18、スパイク反映）**。技術スパイク②③の結果（docs/spikes/SPIKE_AUTH_RLS.md）と PM 判断 D-052〜D-056 を反映した（§4.1、§4.2、§8）。v0.2 は v0.1 の Supabase 構成を、D-041（ユーザー承認）により **Neon ＋ Better Auth ＋ Vercel Blob** に変更したもの
+- 作成：Agent 04（アーキテクト）。状態：**設計のみ。本実装なし・Neon 環境未構築**。ロール・RLS・認証の成立性はスパイクの使い捨てのコードで、ローカルの PostgreSQL 16 に対して確かめた（Neon・Next.js のサーバ上・iOS 実機では未確認）
 - 料金は USD・税別、2026-12 時点の公開情報。確認できない点は【要確認】、試して確かめる点は【要検証】、推定は【試算】【推測】
-- 詳細：DATABASE.md v0.2（テーブル・RLS・認証）、API.md v0.2（Route Handler・同期 API）、DB_PLATFORM_EVALUATION.md（比較）
+- 詳細：DATABASE.md v0.3（テーブル・RLS・認証）、API.md v0.3（Route Handler・同期 API）、DB_PLATFORM_EVALUATION.md（比較）、docs/spikes/SPIKE_AUTH_RLS.md（スパイク②③）
 
 ---
 
@@ -12,7 +12,7 @@
 - 構成：Next.js / TypeScript、Tailwind CSS、shadcn/ui、**Neon Postgres**（Vercel Marketplace 経由）、**Drizzle ORM ＋ node-postgres**、**Better Auth**、**Vercel Blob（非公開ストア）**、Vercel（Pro。Functions は sin1）、Vitest / Playwright。
 - **ブラウザは DB に直接触れない**。すべて Next.js の Route Handler / Server Action を通る（D-041-2）。テナント分離は「アプリのラッパー ＋ DB の RLS」の二重にする（D-041-3）。
 - **ネイティブアプリではなく PWA で足りる**（D-005）。ただし iOS では「Background Sync が使えない」「保存データが消える可能性がある」「ホーム画面のアプリと Safari でデータが共有されない」を前提に作る。
-- 最大の技術リスクは iOS でのオフライン動作と、iOS のホーム画面アプリで Cookie のセッションが保たれるか。Phase 0 で試作（スパイク）して早めに検証する。
+- 最大の技術リスクは iOS でのオフライン動作と、iOS のホーム画面アプリで Cookie のセッションが保たれるか。Phase 0 で試作（スパイク）して早めに検証する。スパイク②③（作業員ログイン・テナント分離）はローカルで成立したが、**iOS 実機と Neon 実環境での確認は未実施**で、Phase 1 着手の条件とする（TASKS.md）。
 
 ### 1.1 Supabase から変更した理由（D-041）
 
@@ -45,9 +45,10 @@ CLAUDE.md 第7章は Supabase を候補に挙げているが、アーキテク�
 [Vercel Functions（sin1）：Next.js Route Handler / Server Action]
   ├ Better Auth（/api/auth/*）… 職長・管理者：メール＋パスワード
   │                              作業員：独自プラグイン（招待QR で端末登録＋PIN）
-  │     └ 認証専用のプール（auth_user ロール。Better Auth の表と認証関数だけ。D-045）
+  │     └ 認証専用の node-postgres プール（auth_user ロール。Better Auth 内蔵のアダプタ。
+  │        Better Auth の表と認証関数だけ。D-045、D-055）
   ├ 同期 API（POST /api/sync）・読み取り API・管理 API
-  │     └ サービス層 → withTenantTx（トランザクションごとに app.user_id / app.tenant_id を設定）
+  │     └ サービス層 → withTenantTx(userId, fn)（トランザクションごとに app.user_id / app.tenant_id を設定。D-054）
   │            └ Drizzle ＋ node-postgres プール（app_user ロール、プーラー経由）
   │                   ▼
   │            [Neon Postgres（aws-ap-southeast-1・シンガポール）] … 全業務テーブルで RLS
@@ -78,14 +79,14 @@ CLAUDE.md 第7章は Supabase を候補に挙げているが、アーキテク�
 |---|---|---|
 | `DATABASE_URL_APP` | `app_user` のプーラー経由の接続文字列 | Vercel（本番・プレビュー）、開発 |
 | `DATABASE_URL_AUTH` | `auth_user`（Better Auth 専用。D-045）のプーラー経由の接続文字列 | Vercel（本番・プレビュー）、開発 |
-| `DATABASE_URL_UNPOOLED`（所有者） | マイグレーション用の直接接続 | CI と開発者の端末だけ。**アプリの実行環境に置かない**【要確認】（Vercel 連携が自動で入れる変数の扱いは Agent 11） |
+| `DATABASE_URL_UNPOOLED`（所有者） | マイグレーション用の直接接続 | CI と開発者の端末だけ。**アプリの実行環境に置かない**（RLS に FORCE を付けないため、所有者での誤接続への備えの一つ。D-052）。Vercel 連携が自動で入れる変数を外す手順は D-057（T0-17） |
 | `BETTER_AUTH_SECRET` | Better Auth の署名鍵 | Vercel、開発 |
 | Blob の認証 | Vercel の OIDC（既定）。必要な場合だけ読み書き用トークン | Vercel |
 | AI の APIキー | Phase 4 で F-10 を ON にする場合だけ | Vercel |
 | IP の HMAC 鍵 | 試行記録で IP を生で保存しないため（DATABASE.md §3.14） | Vercel |
 
 - `NEXT_PUBLIC_` を付けない。秘密を読むモジュールは `server-only` を import する。詳細は SECURITY.md（Agent 09）と Agent 11。
-- Vercel のネイティブ連携は `DATABASE_URL`（プーラー経由）・`DATABASE_URL_UNPOOLED`（直接）などを自動で設定する（出典：https://neon.com/docs/guides/vercel-native-integration ）。これらは所有者ロールのものと想定されるため【要確認】、アプリのコードは `app_user`・`auth_user` 用の変数だけを使う（DATABASE.md §4.1）。
+- Vercel のネイティブ連携は `DATABASE_URL`（プーラー経由）・`DATABASE_URL_UNPOOLED`（直接）などを自動で設定する（出典：https://neon.com/docs/guides/vercel-native-integration ）。これらは所有者ロール `neondb_owner`（BYPASSRLS あり）のものだと確認した（2026-12-20、SPIKE_NEON.md C1）。アプリのコードは `app_user`・`auth_user` 用の変数だけを使い、連携の接続は Phase 1 で外す（D-057）。Neon は PostgreSQL 18（D-058）。
 
 ---
 
@@ -120,11 +121,16 @@ CLAUDE.md 第7章は Supabase を候補に挙げているが、アーキテク�
 - **二重化**：
   1. アプリ：すべての DB アクセスを `withTenantTx` に通す。リクエストごとのトランザクションで `set_config('app.user_id', …, true)` と `set_config('app.tenant_id', …, true)` を設定する。利用者 ID は Better Auth のセッションから、テナント ID は所属から決め、クライアントからは受け取らない。設定できないときは業務クエリを実行せずエラーにする（D-047）。
   2. DB：アプリは所有者でないロール `app_user`（SQL で作成、BYPASSRLS なし）で接続し、RLS は `current_setting('app.user_id')` などで判定する。値が未設定なら0件・書き込み拒否（D-047）。Better Auth は別のロール `auth_user` で接続し、`app_user` は認証の表に触れない（D-045）。マイグレーションは別の所有者ロールで行う。
+- **`withTenantTx(userId, fn)`**：引数は利用者 ID と処理だけで、テナントは同じトランザクション内で有効な所属から引く（D-054）。スパイクは `tenantId` も受け取る3引数で検証した（本実装は D-054）。
+- **RLS の構成（D-052）**：業務テーブルと SECURITY DEFINER 関数はマイグレーション用の所有者ロールが所有し、RLS は `ENABLE` のみで **FORCE は付けない**。SECURITY DEFINER 関数（確定、PIN のロック解除、セッションの失効、認証関数など）は RLS の外で動く前提で、関数の中でテナントと対象（自社の人・自社の行か）を必ず絞り込む。理由：FORCE の効果は所有者の BYPASSRLS の有無で「関数から必要な行が0件」か「無効」に分かれ、Neon の `neondb_owner` の属性に結果が左右されるため（スパイク A3）。所有者での誤接続は、起動時の接続ロールの確認（SECURITY.md §3.4.2、SEC-06）と、所有者の接続文字列を実行環境に置かないこと（§2.2、T0-17）で防ぐ。
+- **関数の EXECUTE（D-053）**：既定で PUBLIC に付くため、スキーマを指定しない `ALTER DEFAULT PRIVILEGES … REVOKE EXECUTE ON FUNCTIONS FROM PUBLIC` と `REVOKE EXECUTE ON ALL FUNCTIONS IN SCHEMA private FROM PUBLIC` で取り消す（DATABASE.md §4.1）。
+- **Drizzle の定義の規約（D-056）**：Drizzle の INSERT は指定しない列も `default` として列挙するため、列単位の権限を使う表（`ky_sheets` の INSERT、`registered_devices` の SELECT など）は、許可した列だけの書き込み用・読み取り用の定義を別に持つ（DATABASE.md §4.5）。
 - 権限の要点：管理者は全現場で職長の権限を兼ねる（D-046）。職長は担当現場の作業員の端末登録の解除・招待の再発行ができる（D-049）。詳細は DATABASE.md §4.4、SECURITY.md §3.5。
 - Neon のプーラーはトランザクションモードの PgBouncer のため、セッション単位の `SET` は使わず、**トランザクション内だけ有効な設定**だけを使う（出典：https://neon.com/docs/connect/connection-pooling ）。
 - KY の確定は DB 関数 `private.confirm_ky_sheet` だけが行える（`app_user` は確定の列を書けない）。確定済みシートの更新はトリガーで拒否する。
 - Blob のパスは `{tenant_id}/` で始め、パスはサーバが決める。DB にもパスと ID の一致を確かめる制約を置く。
 - CI で「会社Aの利用者が会社Bのデータを読めない・書けない」ことを、Neon のブランチ上で自動テストする（DATABASE.md §4.6）。
+- スパイク③の結果：上の構成（`app_user`・`auth_user` のロール、ENABLE のみの RLS、`withTenantTx`、自社の確認を入れた SECURITY DEFINER 関数）は、ローカルの PostgreSQL 16 と node-postgres のプールで成立した。**Neon 固有の点（`neondb_owner` の属性、プーラー経由の `set_config`、連携の `DATABASE_URL` のロール）は未検証**（TASKS.md の Phase 1 着手の条件）。
 
 ### 4.2 認証（D-041-4）
 
@@ -136,6 +142,9 @@ CLAUDE.md 第7章は Supabase を候補に挙げているが、アーキテク�
 | 共有端末で確認する人 | ログインしない。職長（または管理者）のセッションの中で名前を選び手書きサイン。本人認証ではないと画面と記録に明示（F-03） |
 
 - Better Auth のテーブルは Neon に置く。Neon Auth（Vercel 連携で既定で有効になる「Managed Better Auth」。出典：https://neon.com/docs/guides/vercel-native-integration ）は独自プラグインが使えないため使わない。無効化できるかは【要確認】（D-041-1）。
+- **接続（D-055）**：Better Auth には `auth_user` の node-postgres プールを渡し、Better Auth 内蔵のアダプタ（Kysely）で動かす。Drizzle アダプタは使わず、認証の表は業務の Drizzle スキーマに入れない。
+- **ログイン前の独自エンドポイントの CSRF 対策（D-055）**：Better Auth 全体の Origin の確認は Cookie 付きの要求だけが対象のため、端末登録・PIN ログイン・招待の確認と利用には `formCsrfMiddleware` を付ける（API.md §3、SECURITY.md §11）。
+- スパイク②の結果：職長のアカウント作成と標準のログイン、作業員の端末登録・PIN ログイン・ロック、Cookie の発行は、Next.js を使わずにローカルで成立した。**iOS のホーム画面アプリでの Cookie の維持と、Next.js のサーバ上での動作は未検証**（T0-13 の残り）。
 - 招待・パスワード再設定のメール送信サービスはユーザー判断待ち（D-041-4）。MVP はメールを送らず、招待 URL・QR を画面に出して本人に直接渡す運用で回せる設計にした。
 - SMS 認証は有料の SMS 事業者契約が必要なため次フェーズ（D-006）。
 
@@ -194,7 +203,8 @@ CLAUDE.md 第7章は Supabase を候補に挙げているが、アーキテク�
 | **認証を自社で持つ**：Better Auth の設定ミス、独自プラグインの不具合 | Agent 09 のレビューを必須にする。PIN・招待・参加コードの失敗回数はコミットしてから返す（DATABASE.md §4.2）。自動テスト |
 | **iOS のホーム画面アプリで Cookie のセッションが保たれない** | Phase 0 のスパイクで実機検証（D-041-9）。保たれなくても、作業員は登録済み端末の PIN でログインし直せる。送信キューは消さない |
 | iOS で未送信データが消える | 永続化要求、ホーム画面追加、未送信表示と30分の警告、実機検証、必要ならネイティブ化 |
-| **RLS が効いていない**（所有者や BYPASSRLS のロールで接続してしまう） | `app_user`・`auth_user` は SQL で作る（Neon のコンソールで作ったロールは BYPASSRLS を持つ。出典：https://neon.com/docs/manage/roles ）。CI のメタテストで「RLS が有効・`app_user` が BYPASSRLS なし・所有者でない」を確認。アプリ側の `withTenantTx` と二重化 |
+| **RLS が効いていない**（所有者や BYPASSRLS のロールで接続してしまう） | `app_user`・`auth_user` は SQL で作る（Neon のコンソールで作ったロールは BYPASSRLS を持つ。出典：https://neon.com/docs/manage/roles ）。FORCE には頼らず（D-052）、起動時に接続ロールを確かめて所有者・BYPASSRLS のロールなら DB 操作を拒否し（SEC-06）、所有者の接続文字列を実行環境に置かない（T0-17）。CI のメタテストで「RLS が有効・FORCE なし・`app_user` が BYPASSRLS なし・所有者でない・`private` の関数に PUBLIC の EXECUTE なし」を確認（D-053）。アプリ側の `withTenantTx` と二重化 |
+| **SECURITY DEFINER 関数の絞り込み漏れ**（関数は RLS の外で動く） | 関数の中で `current_tenant_id()` と「対象が自社か」を必ず確かめる（D-052）。一覧で管理し Agent 09 がレビュー（SECURITY.md §9.2）。他社の ID を渡すテスト（TEST_PLAN RLS-09）。スパイク A4 で、自社の確認がない版では他社の PIN を解除できてしまうことを再現した |
 | **文脈の漏れ**：プールした接続に別の利用者の設定が残る | トランザクション内だけ有効な `set_config` だけを使い、セッション単位の `SET` を禁止。並行リクエストの自動テスト |
 | 接続数の上限 | プールはモジュールの最上位で作り、`attachDatabasePool` を使う。最大接続数を小さく（出典：https://vercel.com/kb/guide/efficiently-manage-database-connection-pools-with-fluid-compute ） |
 | Neon Free の自動休止からの復帰の遅れ | 開発時は許容。パイロットでは必要なら休止を無効にする（Launch では可能。費用は §7） |

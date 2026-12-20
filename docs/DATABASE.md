@@ -1,9 +1,9 @@
 # DATABASE.md — データベース設計（Neon Postgres ＋ Better Auth ＋ Vercel Blob）
 
-- 版：v0.2（2026-12-18、Neon 構成）。v0.1（Supabase 前提）を D-041 に合わせて書き直し、Phase 0 レビュー指摘への PM 判断（D-028〜D-040）と設計書 v0.2 作成時の PM 判断（D-042〜D-049）を反映した。作成：Agent 04
-- 状態：**設計のみ。未実装・環境未構築・未テスト**。本文中の SQL・TypeScript は説明用の擬似コードで、実行・検証していない
-- 前提資料：REQUIREMENTS.md v0.2、SAFETY.md、ARCHITECTURE.md v0.2、DECISIONS.md（D-001〜D-049。D-028〜D-049 は他の文書より優先。D-027 は D-041 により廃止）、DB_PLATFORM_EVALUATION.md
-- 関連：API.md v0.2（Route Handler・同期 API の約束）。**テーブル名・列名・ロール名・列挙値は本書を、エンドポイント名・エラーコードは API.md を正とする**（他の設計書はこれに合わせる）
+- 版：**v0.3（2026-12-18、スパイク反映）**。技術スパイク②③の結果（docs/spikes/SPIKE_AUTH_RLS.md）と PM 判断 D-052〜D-056 を反映した（変更点は §0.3）。v0.2（Neon 構成）は v0.1（Supabase 前提）を D-041 に合わせて書き直し、D-028〜D-040・D-042〜D-049 を反映したもの。作成：Agent 04
+- 状態：**設計のみ。本実装なし・Neon 環境未構築**。本文中の SQL・TypeScript は説明用の擬似コード。ただし一部（ロール・RLS・`withTenantTx`・SECURITY DEFINER 関数・認証関数）は、スパイクの使い捨てのコード（`spikes/auth-rls/`）で**手元の PostgreSQL 16 に対して**確かめた。Neon では確かめていない
+- 前提資料：REQUIREMENTS.md v0.2、SAFETY.md、ARCHITECTURE.md v0.3、DECISIONS.md（D-001〜D-056。D-028〜D-056 は他の文書より優先。D-027 は D-041 により廃止）、DB_PLATFORM_EVALUATION.md、docs/spikes/SPIKE_AUTH_RLS.md
+- 関連：API.md v0.3（Route Handler・同期 API の約束）。**テーブル名・列名・ロール名・列挙値は本書を、エンドポイント名・エラーコードは API.md を正とする**（他の設計書はこれに合わせる）
 - 表記
   - 【要検証】技術的な挙動を、スパイクや自動テストで確かめる必要がある点
   - 【要確認】仕様・規約・数値など、資料や関係者に確認する必要がある点
@@ -15,7 +15,7 @@
 ## 0. 設計方針（要約）
 
 1. **ブラウザは DB に触れない**（D-041-2）。DB に接続するのは Next.js のサーバ側（Route Handler / Server Action）だけ。ORM は Drizzle、接続は node-postgres のプール。
-2. **テナント分離の二重化**（D-041-3）。(1) アプリ：すべての DB アクセスをテナント限定ラッパー `withTenantTx` に通し、リクエストごとのトランザクションで `app.user_id`・`app.tenant_id` を設定する。設定できないときは業務クエリを実行せずエラーにする。(2) DB：所有者でないロール `app_user` で接続し、全業務テーブルの RLS がその値で判定する。値が未設定なら0件・書き込み拒否になる（どちらも閉じる側。D-047。§4）。Better Auth は `app_user` と別のロール `auth_user` で接続する（D-045）。
+2. **テナント分離の二重化**（D-041-3）。(1) アプリ：すべての DB アクセスをテナント限定ラッパー `withTenantTx` に通し、リクエストごとのトランザクションで `app.user_id`・`app.tenant_id` を設定する。設定できないときは業務クエリを実行せずエラーにする。(2) DB：所有者でないロール `app_user` で接続し、全業務テーブルの RLS がその値で判定する（RLS は ENABLE のみで FORCE は付けず、SECURITY DEFINER 関数は関数内で絞り込む。D-052）。値が未設定なら0件・書き込み拒否になる（どちらも閉じる側。D-047。§4）。Better Auth は `app_user` と別のロール `auth_user` で接続する（D-045）。
 3. **状態を変える処理はサーバのサービス層**（TypeScript）で行い、1操作＝1トランザクションにする。DB は最後の防御として、制約・列権限・トリガーで不変条件を守る。DB 関数にするのは、KY の確定（`private.confirm_ky_sheet`）、監査ログの書き込み（`private.write_audit`）、RLS の補助関数、試行の記録（`private.record_access_attempt` など）、PIN のロック解除（`private.unlock_pin`）、セッションの失効（`private.revoke_user_sessions`）、ログイン前の認証処理（`private.auth_*`）だけ（一覧は §4.5。SECURITY.md §9.2 の特権経路の一覧と一致させる）。
 4. **確定は不変**：確定済みシート・その項目・参加確認記録は、トリガーで更新と削除を拒否する。修正は新しい版を作る（§5）。
 5. **監査ログは追記専用**：`app_user` に書き込み権限を与えず、書き込み口を1つの関数にし、UPDATE・DELETE・TRUNCATE をトリガーで拒否する（§6）。
@@ -59,6 +59,20 @@
 | Phase 3 | near_miss_reports, site_emergency_info、ダッシュボード用の問い合わせ |
 | Phase 4 | ai_suggestion_requests, ai_suggestions（F-10 を実装する場合のみ） |
 
+### 0.3 v0.2 からの変更（v0.3：技術スパイク②③の反映）
+
+| 変更 | 根拠 | 該当 |
+|---|---|---|
+| 業務テーブルの RLS は ENABLE のみで FORCE を付けない。表と SECURITY DEFINER 関数は所有者ロールが所有し、関数は RLS の外で動く前提で関数内の絞り込みを必須にする | D-052（スパイク A3） | §4.1、§4.3、§5.2 |
+| 関数の EXECUTE を PUBLIC から取り消す（スキーマを指定しない `ALTER DEFAULT PRIVILEGES` ＋ `REVOKE … ON ALL FUNCTIONS IN SCHEMA private`） | D-053（スパイク §3-1） | §1、§4.1、§4.5 |
+| `can_manage_worker` の最初に「対象が自社の人か」を置き、管理者の分岐にも効かせる。`unlock_pin`・`revoke_user_sessions` はこの関数を通す（T0-16） | D-052（関数内の対象の絞り込み）、スパイク A4 | §4.3、§3.13、§8.8 |
+| `withTenantTx(userId, fn)` にそろえる（テナントは同じトランザクション内で有効な所属から引く） | D-054（スパイク §3-6） | §4.2 |
+| 列単位の権限を使う表は、Drizzle で許可した列だけの書き込み用・読み取り用の定義を別に持つ | D-056（スパイク §3-2） | §4.5 |
+| Better Auth は `auth_user` の node-postgres プールを内蔵のアダプタで使い、業務の Drizzle とは分ける。ログイン前の独自エンドポイントに `formCsrfMiddleware` を付ける | D-055（スパイク §3-4、§3-8） | §3.20、§8.2、§8.4 |
+| `auth_rate_limits` の列、`auth_accept_staff_invite` が書く `auth_accounts` の値（`provider_id`・`account_id`・`updated_at`）を明記 | スパイク B5、§3-5 | §3.20、§8.3 |
+| PIN のロックの単位を「人単位（有効な端末は1人1台）」と明記 | スパイク §3-7 | §8.5 |
+| 要検証事項の結果（V-1・V-3・V-5 はローカルで一部確認、V-2・V-4・V-10 は未検証） | スパイク §1、§5 | §8.9、§12.1 |
+
 ---
 
 ## 1. 共通規約
@@ -66,11 +80,11 @@
 | 項目 | 規約 |
 |---|---|
 | 命名 | snake_case。テーブル名は複数形。識別子は英語。Better Auth のテーブルも `modelName`・`fields` で `auth_` で始まる snake_case の名前に変える（§3.20） |
-| スキーマ | `public`：テーブル。`private`：RLS 補助関数と SECURITY DEFINER 関数。`app_user` には `private` の USAGE と、使う関数だけの EXECUTE を与える |
+| スキーマ | `public`：テーブル。`private`：RLS 補助関数と SECURITY DEFINER 関数。`app_user` には `private` の USAGE と、使う関数だけの EXECUTE を与える。関数の EXECUTE は既定で PUBLIC に付くため、PUBLIC からは取り消す（D-053。§4.1） |
 | 主キー | `uuid`。端末で作られうる行（ky_sheets, ky_items, ky_participants, ky_participant_voids, near_miss_reports, attachments）は**端末が UUIDv4 を発行**（`crypto.randomUUID()`）。それ以外は `default gen_random_uuid()`。Better Auth のテーブルも uuid（`advanced.database.generateId: "uuid"`） |
 | テナント内の参照 | 子テーブルは `(tenant_id, 親_id)` の複合外部キーで親の `UNIQUE (tenant_id, id)` を参照する。別テナントの行を指す参照を DB レベルで作れなくするため（サーバのバグに対する防御） |
 | 時刻 | `timestamptz`。サーバ時刻は `created_at`・`updated_at`（`default now()`）。端末の操作時刻は `client_*_at`（端末の時計なので信用せず、参考値として表示する） |
-| 日付 | `work_date` などは `date`。会社のタイムゾーン（`tenants.timezone`、既定 `Asia/Tokyo`）で解釈する |
+| 日付 | `work_date` などは `date`。会社のタイムゾーン（`tenants.timezone`、既定 `Asia/Tokyo`）で解釈する。Neon のサーバーの TimeZone は GMT のため、`current_date` などサーバーの日付を既定値に使わない（SPIKE_NEON.md §2） |
 | 列挙値 | `text` ＋ `CHECK` 制約（enum 型は値の追加・変更が重いため）。値は英語、画面表示は日本語に変換 |
 | `updated_at` | 共通トリガー `private.set_updated_at()` で更新 |
 | 文字数 | `CHECK (char_length(x) BETWEEN a AND b)` で上限を持つ |
@@ -437,7 +451,7 @@ erDiagram
 | locked_at | timestamptz | Y | | ロックされた時刻。NULL でなければロック中。解除は職長か管理者（`private.unlock_pin`） |
 | last_login_at | timestamptz | Y | | |
 
-- RLS 有効・ポリシーなし。`app_user`・`auth_user` には表の権限を一切与えない。読み書きは §8.4 の `private.auth_*` 関数（`auth_user` が実行）と `private.unlock_pin`（`app_user` が実行。呼び出し者が `can_manage_worker` を満たすことを関数内で確認）だけ。
+- RLS 有効・ポリシーなし。`app_user`・`auth_user` には表の権限を一切与えない。読み書きは §8.4 の `private.auth_*` 関数（`auth_user` が実行）と `private.unlock_pin`（`app_user` が実行。呼び出し者が `can_manage_worker(p_member_id)` を満たすこと＝対象が自社の人で、管理者か担当現場の職長であることを関数内で確認。満たさなければ `TARGET_NOT_FOUND`。§4.3、D-052）だけ。
 
 ### 3.13a registered_devices（登録済み端末）
 
@@ -574,10 +588,12 @@ Better Auth の中核スキーマは `user`・`session`・`account`・`verificat
 | auth_sessions | session | id, userId → user_id, token（UNIQUE）, expiresAt → expires_at, ipAddress → ip_address, userAgent → user_agent, created_at, updated_at | Cookie のセッション。停止・端末の再登録・パスワード再設定のときに、その利用者の行を削除して失効させる（§8.8） |
 | auth_accounts | account | id, userId → user_id, accountId → account_id, providerId → provider_id, password, ほか OAuth 用の列 | 職長・管理者だけ `provider_id = 'credential'` の行を持ち、パスワードのハッシュ（Better Auth 既定は scrypt。出典：https://better-auth.com/docs/authentication/email-password ）を入れる。**作業員は行を持たない**ので、メール＋パスワードではログインできない |
 | auth_verifications | verification | id, identifier, value, expiresAt → expires_at, created_at, updated_at | Better Auth の内部用。メール送信サービスが未契約のため、MVP ではほぼ使わない |
-| auth_rate_limits | rateLimit | key, count, lastRequest → last_request | Better Auth のレート制限の記録（`rateLimit.storage: "database"`）。サーバレスではメモリ保存は不向きとされている（出典：https://better-auth.com/docs/concepts/rate-limit ） |
+| auth_rate_limits | rateLimit | id（uuid、PK）, key（text、UNIQUE）, count（integer）, lastRequest → last_request（bigint。ミリ秒の時刻） | Better Auth のレート制限の記録（`rateLimit.storage: "database"`、`rateLimit.modelName: "auth_rate_limits"`、`fields: { lastRequest: "last_request" }`）。サーバレスではメモリ保存は不向きとされている（出典：https://better-auth.com/docs/concepts/rate-limit ）。この改名と DB 保存で記録・429 が動くことをスパイク B5 で確認（ローカル） |
 
-- これらの表は**テナントに属さない**ため RLS を使わない。Better Auth は**認証専用のロール `auth_user` で接続する**（D-045。§4.1）。`app_user` にはこれらの表の権限を与えず、`auth_user` には業務テーブルの権限を与えない。業務のコードからはこれらの表を読み書きしない（Drizzle のスキーマと接続を認証モジュールに分け、レビューで確認する）。両方にまたがる処理（招待の利用・端末登録・PIN 照合・セッションの失効）は §4.5 の SECURITY DEFINER 関数で行う。
-- 【要検証】`modelName`・`fields` の変更と uuid の ID が、Drizzle アダプターと Better Auth の CLI（スキーマ生成）で問題なく動くこと（V-3）。
+- これらの表は**テナントに属さない**ため RLS を使わない。Better Auth は**認証専用のロール `auth_user` で接続する**（D-045。§4.1）。`app_user` にはこれらの表の権限を与えず、`auth_user` には業務テーブルの権限を与えない。両方にまたがる処理（招待の利用・端末登録・PIN 照合・セッションの失効）は §4.5 の SECURITY DEFINER 関数で行う。
+- **接続とアダプタ（D-055）**：Better Auth には `auth_user` の node-postgres プールを渡し、**Better Auth 内蔵のアダプタ（Kysely）**で動かす。Drizzle アダプタは使わない。これらの表は業務の Drizzle スキーマに入れず、業務のコードからは読み書きしない（認証モジュールに閉じ、レビューで確認する）。
+- `auth_accounts.updated_at`・`auth_sessions.updated_at` には DB の既定値を置かない（Better Auth が値を書く）。DB 関数でこれらの表に INSERT するときは値を入れる（§8.3。スパイク §3-5）。
+- `modelName`・`fields` の変更と uuid の ID は、内蔵アダプタで動くことをスパイク B5・B6 で確認した（ローカル）。DDL はスパイクでは `getMigrations()` の出力をもとに手で書いた。本実装でマイグレーション（§1）にどう取り込むか（Better Auth の CLI の出力を手書き SQL に入れるなど）は Phase 1 で決める（V-3）。
 - 【要確認】`auth_sessions.ip_address` を保存するか（個人情報の最小化。Agent 09）。
 
 ---
@@ -588,17 +604,22 @@ Better Auth の中核スキーマは `user`・`session`・`account`・`verificat
 
 | ロール | 用途 | 接続 | 性質 |
 |---|---|---|---|
-| 所有者ロール（Neon の既定 `neondb_owner` など） | マイグレーション、運用者のスクリプト（会社の作成、AI の法務確認の記録）だけ | プーラーを通さない直接接続（`DATABASE_URL_UNPOOLED`）。アプリの実行環境には渡さない【要確認】（Agent 11） | 全テーブル・関数の所有者。RLS を回避できる（下記） |
+| 所有者ロール（Neon の既定 `neondb_owner` など） | マイグレーション、運用者のスクリプト（会社の作成、AI の法務確認の記録）だけ | プーラーを通さない直接接続（`DATABASE_URL_UNPOOLED`）。アプリの実行環境には渡さない（手順は T0-17。未着手）（Agent 11） | 全テーブル・関数の所有者。業務テーブルに FORCE を付けないため（D-052）、**常に RLS の対象外**として扱う（下記） |
 | `app_user` | アプリの実行時の業務の接続（`withTenantTx`） | プーラー経由（`DATABASE_URL` を `app_user` 用に作った値。環境変数名の例 `DATABASE_URL_APP`） | ログイン可。**スーパーユーザーでも所有者でもなく、BYPASSRLS を持たない**。Better Auth の表の権限を持たない |
 | `auth_user` | Better Auth（`/api/auth/*` と独自プラグイン）の接続だけ（D-045） | プーラー経由（環境変数名の例 `DATABASE_URL_AUTH`） | `app_user` と同じ属性（SQL で作る・BYPASSRLS なし・所有者でない）。Better Auth の表（§3.20）と `private.auth_*` 関数の権限だけを持ち、業務テーブルの権限を持たない |
 
-- Postgres では、テーブルの所有者と BYPASSRLS 属性を持つロールは RLS を回避する（出典：https://www.postgresql.org/docs/current/ddl-rowsecurity.html ）。そのため実行時は所有者でないロールで接続する。Neon も、アプリの接続には権限の小さいロールを使い、所有者はマイグレーション専用にするよう案内している（出典：https://neon.com/guides/rls-multi-tenant-apps ）。
+- Postgres では、テーブルの所有者（FORCE しない限り）と BYPASSRLS 属性を持つロール（常に）は RLS を回避する（出典：https://www.postgresql.org/docs/current/ddl-rowsecurity.html ）。そのため実行時は所有者でないロールで接続する。Neon も、アプリの接続には権限の小さいロールを使い、所有者はマイグレーション専用にするよう案内している（出典：https://neon.com/guides/rls-multi-tenant-apps ）。
+- **所有と FORCE の方針（D-052）**：業務テーブルと SECURITY DEFINER 関数（RLS 補助関数のうち所属を引くもの、`confirm_ky_sheet`、`write_audit`、`record_access_attempt`・`recent_failure_count`、`unlock_pin`、`revoke_user_sessions`、`private.auth_*`）は**マイグレーション用の所有者ロールが所有**する。業務テーブルは `ENABLE ROW LEVEL SECURITY` だけにし、**`FORCE ROW LEVEL SECURITY` は付けない**。
+  - したがって SECURITY DEFINER 関数は **RLS の外で動く**。関数の中で `private.current_tenant_id()`・`private.my_member_id()` による絞り込みと「対象が自社か」の確認を必ず行う（§4.3、§5.2、§8.8）。
+  - 理由（スパイク A3。ローカルの PostgreSQL 16 で確認）：FORCE を付けると、所有者が BYPASSRLS を持たない場合は関数の中から必要な行が0件になり（memberships に付けると補助関数が所属を引けず、正規の利用者も0件）、持つ場合は FORCE が効かない。Neon の `neondb_owner` が BYPASSRLS を持つかは未確認だが、FORCE を付けなければどちらでも同じ動きになる。
+  - 所有者として誤って接続する事故は、FORCE ではなく、起動時の接続ロールの確認（SECURITY.md §3.4.2、SEC-06）と、所有者の接続文字列をアプリの実行環境に置かないこと（T0-17）で防ぐ。
+  - 不採用：「FORCE ＋ 所有者向けのテナント限定ポリシー」（関数の中でも他社の行が見えない多層防御）。全表へのポリシー追加、テナントの決まらないログイン前の `private.auth_*` の扱い、所有者による運用・バックアップ（`row_security=off`）の失敗があり MVP には重い。Phase 1 以降で必要なら再評価する（スパイク §2.2）。
 - 認証用のロールを分ける理由（D-045）：Better Auth の表は全テナントの利用者のメールアドレス・セッションを持ち、`tenant_id` がなく RLS の外にある。業務のクエリの不具合が認証情報に届かないようにする。
 - **`app_user`・`auth_user` は SQL の `CREATE ROLE` で作る**。Neon のコンソール・API で作ったロールは `neon_superuser` の権限を受け継ぎ、2023年8月以降に作られたプロジェクトでは `neon_superuser` に BYPASSRLS が含まれる。SQL で作ったロールは `neon_superuser` に属さない（出典：https://neon.com/docs/manage/roles ）。
-- Vercel のネイティブ連携が自動で入れる `DATABASE_URL` などは所有者のロールの接続文字列と想定される【要確認】ため、**アプリのコードでは使わない**。`app_user` 用の接続文字列を別の環境変数に置く（Agent 11）。
+- Vercel のネイティブ連携が自動で入れる `DATABASE_URL`・`DATABASE_URL_UNPOOLED` は所有者ロール `neondb_owner`（BYPASSRLS・CREATEROLE あり、`neon_superuser` に所属）の接続文字列である（2026-12-20 に確認。SPIKE_NEON.md C1）ため、**アプリのコードでは使わない**。実行環境から外す手順は D-057。`app_user` 用の接続文字列を別の環境変数に置く（Agent 11）。FORCE に頼らない構成（D-052）なので、この変数をアプリの実行環境から外す手順（T0-17）が誤接続への備えの一つになる。
 - Neon のブランチ（Vercel のプレビュー環境用など）にも `app_user`・`auth_user` とその権限が複製されること【要検証】（V-4）。
 
-擬似コード（未検証。所有者ロールで実行するマイグレーション）：
+擬似コード（所有者ロールで実行するマイグレーション。ロールの作成・関数の EXECUTE の取り消し・ENABLE のみの RLS はスパイク A1・A3 でローカルの PostgreSQL 16 に対して確認。Neon では未確認）：
 
 ```sql
 create role app_user login password :'app_user_password'
@@ -608,11 +629,27 @@ create role auth_user login password :'auth_user_password'
 grant usage on schema public, private to app_user, auth_user;
 -- テーブル・列・関数の権限は §4.5 のとおり個別に与える（既定では何も与えない）
 alter default privileges in schema public revoke all on tables from public;
+
+-- 関数の EXECUTE は既定で PUBLIC に付く（D-053）。
+-- 「… IN SCHEMA private REVOKE …」はスキーマ単位の既定に追加されるだけで、全体の既定（PUBLIC への EXECUTE）を取り消せない。
+-- そのためスキーマを指定せずに取り消す（このロール＝所有者が今後作る関数に効く）
+alter default privileges for role <所有者ロール> revoke execute on functions from public;
+
+-- （テーブル・関数・ポリシーの作成）
+
+-- 業務テーブルは ENABLE のみ。FORCE は付けない（D-052）
+alter table public.sites enable row level security;
+
+-- マイグレーションの最後に毎回：既にある関数からも PUBLIC の EXECUTE を外す（既定権限の設定漏れへの保険。D-053）
+revoke execute on all functions in schema private from public;
 ```
 
 ### 4.2 リクエストごとの文脈設定（`withTenantTx`）
 
-アプリのすべての DB アクセスは、このラッパーを通す（D-041-3）。
+アプリのすべての DB アクセスは、このラッパーを通す（D-041-3）。引数は **`withTenantTx(userId, fn)`** とし、テナントは同じトランザクション内で有効な所属から引く。クライアントからテナントを受け取らない（D-054。1人1社：§0.1）。
+
+- スパイク（A2）は `withTenantTx(userId, tenantId, fn)` の3引数で検証した（`tenantId` を同じトランザクション内で有効な所属と照合し、一致しなければ `MEMBERSHIP_INACTIVE`）。本実装は D-054 の2引数とする。1人1社のため安全性は同じ。
+- スパイク A2 でローカル（node-postgres のプール）に対して確認したこと：他社の行は ID を指定しても0件・INSERT は RLS 違反・UPDATE は0件。利用者 ID が空なら `AUTH_REQUIRED`、所属がない・停止中なら `MEMBERSHIP_INACTIVE` で `fn` は0回。同じ接続を使い回してもトランザクション後に値が残らない（成功・例外の両方）。並行40件で取り違えなし。**Neon のプーラー（PgBouncer）経由は未確認**（V-5）。
 
 ```ts
 // lib/db/pool.ts：プールはモジュールの最上位で1回だけ作る
@@ -642,9 +679,9 @@ export async function withTenantTx<T>(userId: string, fn: (tx: Tx, actor: Actor)
 }
 ```
 
-- `set_config(..., true)` は**トランザクション内だけ有効**（出典：https://www.postgresql.org/docs/current/functions-admin.html ）。Neon のプーラーはトランザクションモードの PgBouncer で、セッション単位の `SET` はサーバ側の接続に残り他の利用者に影響しうるため使えない（出典：https://neon.com/docs/connect/connection-pooling ）。したがって**セッション単位の `SET` は使わない**。
+- `set_config(..., true)` は**トランザクション内だけ有効**（出典：https://www.postgresql.org/docs/current/functions-admin.html ）。Neon のプーラーはトランザクションモードの PgBouncer で、セッション単位の `SET` はサーバ側の接続に残り他の利用者に影響しうるため使えない（出典：https://neon.com/docs/connect/connection-pooling ）。したがって**セッション単位の `SET` は使わない**。Neon で、セッション単位（`set_config(…, false)`）で入れた値が別のクライアントから見えることを再現した（SPIKE_NEON.md C3）。`set_config(…, false)` と `LOCAL` なしの `SET` はコードレビューで必ず指摘する。
 - プールはモジュールの最上位で作り、接続は `finally` で必ず返す。Fluid compute では `attachDatabasePool` を使う（出典：https://vercel.com/kb/guide/efficiently-manage-database-connection-pools-with-fluid-compute 、https://neon.com/docs/guides/vercel-connection-methods ）。プールに置くのは接続だけで、利用者ごとの状態は置かない。
-- 利用者 ID は Better Auth のセッションから取る（クライアントが送った値を使わない）。テナント ID は所属から決める（クライアントから受け取らない）。
+- 利用者 ID は Better Auth のセッションから取る（クライアントが送った値を使わない）。テナント ID は所属から決める（クライアントから受け取らない。D-054）。
 - **失敗を残す処理の約束**：参加コード・PIN・招待トークンの失敗は、`fn` が例外を投げずに「失敗の結果」を返し、失敗の記録をコミットしてから API がエラー応答を返す。例外で巻き戻すと失敗回数が残らない（v0.1 の不具合）。それ以外の業務ルール違反（確定条件を満たさないなど）は、残すものがないので例外で巻き戻してよい。
 - **文脈が未設定のときの扱い（D-047。どちらも閉じる側に倒す）**：
   - アプリ：`withTenantTx` は、`app.user_id` と `app.tenant_id` の両方を設定できた後でなければ `fn`（業務クエリ）を実行しない。利用者 ID がない・有効な所属がないときは `fn` を呼ばずにエラー（API は 401 `AUTH_REQUIRED` / 403 `MEMBERSHIP_INACTIVE`）。プールや Drizzle の接続はラッパーのモジュールの外に出さない（ESLint と CI で検査。SECURITY.md §3.4.4）。
@@ -652,7 +689,9 @@ export async function withTenantTx<T>(userId: string, fn: (tx: Tx, actor: Actor)
 
 ### 4.3 RLS 補助関数
 
-`private` スキーマに置く。所属を引く関数は `SECURITY DEFINER`・`STABLE`・`SET search_path = ''` とし、名前はすべてスキーマ修飾する（ポリシーの中で memberships の RLS が再帰しないようにするため）。`app_user` に EXECUTE を与える。
+`private` スキーマに置く。所属を引く関数は `SECURITY DEFINER`・`STABLE`・`SET search_path = ''` とし、名前はすべてスキーマ修飾する（ポリシーの中で memberships の RLS が再帰しないようにするため）。所有者ロールが所有し、**RLS の外で動く**（D-052。§4.1）ので、関数自身が `current_tenant_id()`・`my_member_id()` で絞り込む。`app_user` に EXECUTE を与え、PUBLIC からは取り消す（D-053）。
+
+- 独自の設定値は、一度設定するとトランザクション後に NULL ではなく**空文字**で残る（スパイク §3-3 で確認）。`current_user_id()`・`current_tenant_id()` の `nullif(…, '')` は省略できない。
 
 | 関数 | 戻り値 | 仕様 |
 |---|---|---|
@@ -666,7 +705,7 @@ export async function withTenantTx<T>(userId: string, fn: (tx: Tx, actor: Actor)
 | `private.is_site_foreman(p_site uuid)` | boolean | `site_members.role_in_site = 'foreman'` に自分がいる |
 | `private.can_manage_site(p_site uuid)` | boolean | `is_site_foreman(p_site)` または管理者。**管理者は全現場で職長の権限を兼ねる**（D-046）。KY の作成・確定、共有端末での記録、署名、AI 提案の判定はこの関数で行う |
 | `private.can_read_site(p_site uuid)` | boolean | `is_site_member(p_site)` または管理者 |
-| `private.can_manage_worker(p_member uuid)` | boolean | 管理者、または対象が `role = 'worker'` で、自分が `role_in_site = 'foreman'` の現場の担当であること（D-011、D-049）。作業員の招待・端末の取消・PIN のロック解除の判定に使う |
+| `private.can_manage_worker(p_member uuid)` | boolean | **最初に、対象が自社の人（`memberships.tenant_id = current_tenant_id()`）で、自分に有効な所属があること**を確かめる（T0-16。管理者の分岐にも効かせる。D-052）。そのうえで、管理者、または対象が `role = 'worker'` で、自分が `role_in_site = 'foreman'` の現場の担当であること（D-011、D-049）。作業員の招待・端末の取消・PIN のロック解除・セッションの失効の判定に使う。`unlock_pin`・`revoke_user_sessions` は必ずこの関数を通す |
 
 擬似コード（未検証）：
 
@@ -682,11 +721,36 @@ revoke all on function private.my_member_id() from public;
 grant execute on function private.my_member_id() to app_user;
 
 -- ポリシーでの使い方
-alter table public.sites enable row level security;
+alter table public.sites enable row level security;   -- ENABLE のみ（D-052）
 create policy sites_select on public.sites for select to app_user
   using (tenant_id = (select private.current_tenant_id())
          and (select private.can_read_site(id)));
+
+-- T0-16：対象が自社の人かを、管理者の分岐より先に確かめる。
+-- ポリシーの中では行の tenant_id 条件が別にあるが、SECURITY DEFINER 関数（RLS の外）から呼ぶと
+-- 対象の行は絞られていないため、この関数自身が対象のテナントを確かめる（スパイク A4 で確認）
+create function private.can_manage_worker(p_member uuid) returns boolean
+language sql stable security definer set search_path = '' as $$
+  select exists (
+    select 1 from public.memberships t
+    where t.id = p_member
+      and t.tenant_id = private.current_tenant_id()   -- 自社の人か（管理者の分岐にも効く）
+      and private.my_member_id() is not null
+      and ( private.is_tenant_admin()
+            or ( t.role = 'worker'
+                 and exists (select 1
+                             from public.site_members me
+                             join public.site_members target
+                               on target.site_id = me.site_id and target.tenant_id = me.tenant_id
+                             where me.member_id = private.my_member_id()
+                               and me.role_in_site = 'foreman'
+                               and target.member_id = t.id
+                               and target.role_in_site = 'worker') ) )
+  )
+$$;
 ```
+
+- スパイク A4 の対照テストで、自社の条件のない素朴な版では会社A の管理者が会社B の作業員の PIN を解除できてしまうことを再現した。上の版では `TARGET_NOT_FOUND` になり、会社B の状態は変わらない（RLS-09）。
 
 - 補助関数は `memberships.status = 'active'` の行だけを見る。**停止された人はセッションが残っていても次のリクエストからアクセスできない**。
 - 関数呼び出しは `(select ...)` で包み、行ごとの再評価を避ける。ポリシーで絞り込む列にはインデックスを張る【要検証】性能（V-6）。
@@ -739,22 +803,32 @@ create policy sites_select on public.sites for select to app_user
 | invites | INSERT。UPDATE は `revoked_at` だけ（`used_at` は認証関数が書く） |
 | pin_credentials, access_attempts, audit_logs | 表の権限なし |
 | Better Auth のテーブル（auth_*） | **権限なし**（D-045。`auth_user` だけが使う） |
-| `private` の関数 | 補助関数（§4.3）、`confirm_ky_sheet`、`write_audit`、`record_access_attempt`、`recent_failure_count`、`unlock_pin`、`revoke_user_sessions`（§8.8）の EXECUTE だけ。`auth_*` と `verify_ky_sheet_integrity`（自動テストと運用者用。§5.4）は与えない |
+| `private` の関数 | 補助関数（§4.3）、`confirm_ky_sheet`、`write_audit`、`record_access_attempt`、`recent_failure_count`、`unlock_pin`、`revoke_user_sessions`（§8.8）の EXECUTE だけ。`auth_*` と `verify_ky_sheet_integrity`（自動テストと運用者用。§5.4）は与えない。**PUBLIC の EXECUTE は取り消す**（D-053。取り消さないと `auth_user` も `confirm_ky_sheet` を実行できた：スパイク §3-1） |
 | シーケンス | identity 列のある表の INSERT に必要な USAGE |
+
+**Drizzle の定義の規約（D-056。スパイク §3-2）**
+
+- Drizzle の INSERT は、値を指定しない列も `default` として列挙する（drizzle-orm 0.45.4 で確認）。そのため列単位の権限を使う表を、全列を定義した Drizzle の表で INSERT すると、権限のない列を指定していなくても `permission denied` になる。
+- 列単位の権限を使う表は、**許可した列だけを持つ書き込み用・読み取り用の Drizzle の定義を別に持ち**、その操作ではそちらを使う。全列の定義は、権限のある操作と型の参照だけに使う。
+  - `ky_sheets` の INSERT：下書きの列だけの定義（スパイクの `kySheetDraftWrite`）。全列の定義では失敗し、下書きの列だけの定義で通ることをスパイクで確認した
+  - `memberships` の INSERT（`user_id` を除く）：同じ理由で必要と推測【要検証】
+  - `registered_devices` の SELECT（`device_secret_hash` を除く）：全列を定義した SELECT も同じ理由で失敗すると推測【要検証】
+  - 列を限った UPDATE（`tenants`・`memberships`・`ky_sheets`・`registered_devices`・`invites`）で Drizzle が余分な列を書かないか【要検証】（`$onUpdate` などを使わない）
+- TEST_PLAN の RLS-15（自社のデータは期待どおり読み書きできる）で、本実装の Drizzle の定義を通して確かめる。
 
 **`auth_user` の権限（D-045）**
 
 | 対象 | 与える権限 |
 |---|---|
 | Better Auth のテーブル（auth_*） | SELECT・INSERT・UPDATE・DELETE（RLS なし。§3.20） |
-| `private` の関数 | `auth_*`（§8.3・§8.4。ログイン前の招待の確認・利用、端末登録、PIN 照合）の EXECUTE だけ |
+| `private` の関数 | `auth_*`（§8.3・§8.4。ログイン前の招待の確認・利用、端末登録、PIN 照合）の EXECUTE だけ（PUBLIC の EXECUTE は取り消す。D-053） |
 | 業務テーブル・`access_attempts`・`audit_logs` | 権限なし（必要な読み書きは `auth_*` 関数の中で行う） |
 
 ### 4.6 RLS の自動テスト観点（CI で実行。詳細は TEST_PLAN で）
 
 テストは Neon のブランチ（本番と切り離したコピー）と CI 内の Postgres で、`app_user` で接続するか、テスト用の接続から `SET ROLE app_user`（トランザクション内なら `SET LOCAL ROLE app_user`）に切り替え、`set_config` で利用者を切り替えて行う（Neon の手順：https://neon.com/guides/test-rls-on-neon-branches ）。テスト ID は TEST_PLAN.md §5.1・§5.2。
 
-1. メタテスト：業務テーブル（`tenant_id` を持つ表）すべてで `relrowsecurity` が真であること。`app_user`・`auth_user` が BYPASSRLS を持たず、どの表の所有者でもないこと
+1. メタテスト：業務テーブル（`tenant_id` を持つ表）すべてで `relrowsecurity` が真で、`relforcerowsecurity` が偽（意図的。D-052）であること。`app_user`・`auth_user` が BYPASSRLS を持たず、どの表・関数の所有者でもないこと。`private` の関数に PUBLIC の EXECUTE がないこと（D-053）
 2. 会社A の各ロールで、会社B の全テーブルの行が 0 件であること、INSERT・UPDATE が失敗すること（F-01 の受け入れ基準）
 3. `app.user_id`・`app.tenant_id` を設定しない状態、または所属のないテナントを設定した状態で、全業務テーブルが 0 件・書き込み失敗になること。`withTenantTx` が文脈を設定できないとき業務クエリを実行せずエラーにすること（D-047）
 4. 作業員が担当外の現場の KY・緊急連絡先を読めないこと、他人の名簿・他人の確認記録・他人のヒヤリハットを読めないこと。担当外の現場のシートに本人端末の確認を書けないこと（D-028）
@@ -762,7 +836,7 @@ create policy sites_select on public.sites for select to app_user
 6. `app_user` で確定の列を書けないこと、`status = 'confirmed'` の行を直接作れないこと、audit_logs・pin_credentials・access_attempts に直接書けないこと
 7. 職長が緊急連絡先を更新できないこと（D-032）
 8. 管理者が担当していない現場でも KY の作成・確定、共有端末での記録ができること（D-046）。職長は担当外の現場ではできないこと
-9. 職長が担当現場の作業員の端末・招待を取り消せ、担当外の作業員・職長・管理者の端末・招待は取り消せないこと（D-049）
+9. 職長が担当現場の作業員の端末・招待を取り消せ、担当外の作業員・職長・管理者の端末・招待は取り消せないこと（D-049）。**他社の管理者・職長が `unlock_pin`・`revoke_user_sessions` に自社でない `member_id` を渡すと `TARGET_NOT_FOUND` で、対象の状態が変わらないこと**（T0-16、D-052）
 10. `app_user` が Better Auth の表（auth_*）を読み書きできず、`auth_user` が業務テーブルを読み書きできないこと（D-045）
 11. テストが本当に失敗しうることの確認（一時的に `using (true)` のポリシーを足すとテストが失敗すること）
 
@@ -788,7 +862,8 @@ confirmed（第n版）──(新しい版の下書きを保存)──▶ 第n+1�
 
 - `private.confirm_ky_sheet(p_sheet_id uuid, p_expected_draft_revision integer, p_client_confirmed_at timestamptz) returns jsonb`。SECURITY DEFINER（所有者ロールが所有）、`SET search_path = ''`。`app_user` に EXECUTE を与える。同期 API の `ky_sheet.confirm`（API.md §8.3）がサービス層から呼ぶ。
 - `app_user` は確定の列を書けず、CHECK 制約が「`confirmed` なら確定の列がすべて埋まっている」ことを求めるため、**この関数を通さずに確定済みの行を作る方法はない**（v0.1 の設定値 `safeflow.confirming` による判定は、`app_user` も同じ設定をできてしまうため廃止）。
-- この関数は所有者の権限で動き RLS を回避するので、関数の中で必ず `app.user_id`・`app.tenant_id` から呼び出し者を決め、`tenant_id = current_tenant_id()` で絞り、§5.5 の条件を確かめる。
+- この関数は所有者が所有し、業務テーブルに FORCE を付けないため（D-052）**RLS の外で動く**。関数の中で必ず `app.user_id`・`app.tenant_id` から呼び出し者を決め、`tenant_id = current_tenant_id()` で絞り、§5.5 の条件を確かめる。他社のシート ID は「見つからない」として扱う（スパイク A4 で確認。TEST_PLAN RLS-09）。
+- EXECUTE は `app_user` だけに与え、PUBLIC からは取り消す（D-053）。
 - 確定条件を満たさないときは `raise exception using errcode = 'P0001', message = 'KY_...'` で例外を出し、トランザクションごと巻き戻す（残すべき失敗の記録はない）。サービス層がエラーコードに変換する。
 - 関数の中で：§5.5 の確認 → `is_late_entry`・`is_early_entry` の計算 → `confirmed_by_name` の設定 → スナップショットとハッシュ（§5.4）→ 参加コード（§5.6）→ `confirmed` に更新 → 監査ログ `ky_sheet.confirmed`。
 
@@ -1019,19 +1094,27 @@ create trigger audit_logs_no_truncate
 | ID | `advanced.database.generateId: "uuid"` | §3.20 |
 | レート制限 | `storage: "database"`。`/sign-in/email` は厳しめの個別ルール【初期案】 | 本番では既定で有効。サーバレスではメモリ保存が不向き（出典：https://better-auth.com/docs/concepts/rate-limit ） |
 | Server Action からの呼び出し | `nextCookies` プラグイン【要検証】 | Cookie の設定を Server Action から行うため |
+| DB 接続・アダプタ | `auth_user` の node-postgres プールを渡し、Better Auth 内蔵のアダプタ（Kysely）で使う。Drizzle アダプタは使わない | D-055。業務の Drizzle とスキーマ・接続を分ける（§3.20）。スパイク B5〜B8 で動作を確認（ローカル） |
+| レート制限の表 | `rateLimit.modelName: "auth_rate_limits"`、`fields: { lastRequest: "last_request" }` | §3.20。スパイク B5 で確認 |
+| Origin の確認 | 既定のまま有効（`advanced.disableOriginCheck` を true にしない）。ログイン前の独自エンドポイントには `use: [formCsrfMiddleware]` を付ける（§8.4）。**テストでは `disableOriginCheck: false` を明示**する | D-055。Better Auth は `NODE_ENV=test` のとき Origin の確認を省くため、明示しないとテストで確認漏れに気づけない（スパイク §3-4） |
 
 ### 8.3 職長・管理者のアカウント（個人招待 `staff_account`）
 
 1. 管理者が名簿に人を追加し（`memberships`：氏名、role = foreman / admin、user_id = NULL）、`staff_account` の招待を発行する（メールアドレスを入力）。会社の最初の管理者は、運用者がスクリプトで名簿行と招待を作る。
 2. 招待 URL（`https://<アプリ>/staff-invite#t=<トークン>`）を画面に表示し、本人に直接渡す。トークンは URL のフラグメント（`#` 以降）に入れ、サーバのアクセスログや Referer に残さない。トークン本体は発行時に一度だけ表示し、DB にはハッシュだけを保存する。
 3. 本人がホーム画面のアプリで招待を開き、会社名・氏名・メールアドレスを確かめ、パスワードを2回入力する（`POST /api/auth/staff-invite/accept`。API.md §3.3）。
-4. サーバはパスワードの強度を確かめ、Better Auth と同じ方式（scrypt）でハッシュしてから、`auth_user` の接続で DB 関数 `private.auth_accept_staff_invite(p_token_hash, p_password_hash, p_ip_hash)` を呼ぶ。関数は1つのトランザクションで：招待の検証（存在・未使用・未取消・期限内・対象者が有効）→ アカウントがなければ `auth_users` と `auth_accounts`（credential）を作り `memberships.user_id` を結ぶ。あればパスワードを置き換え、その人の `auth_sessions` をすべて削除する（パスワード再設定）→ 招待を使用済みに → 監査ログ `auth.staff_password_set`。結果は jsonb で返し、失敗（無効なトークン）も例外にせず `access_attempts` に記録してコミットする。
+4. サーバはパスワードの強度を確かめ、独自エンドポイントの中で Better Auth の設定どおりのハッシュ関数 **`ctx.context.password.hash`**（既定は scrypt）でハッシュしてから、`auth_user` の接続で DB 関数 `private.auth_accept_staff_invite(p_token_hash, p_password_hash, p_ip_hash)` を呼ぶ。関数は1つのトランザクションで：招待の検証（存在・未使用・未取消・期限内・対象者が有効）→ アカウントがなければ `auth_users` と `auth_accounts` を作り `memberships.user_id` を結ぶ。あればパスワードを置き換え（`updated_at` も更新）、その人の `auth_sessions` をすべて削除する（パスワード再設定）→ 招待を使用済みに → 監査ログ `auth.staff_password_set`。結果は jsonb で返し、失敗（無効なトークン）も例外にせず `access_attempts` に記録してコミットする。
+   - **`auth_accounts` に入れる値**（スパイク §3-5）：`provider_id = 'credential'`、`account_id = user_id`（uuid を文字列にした値）、`password`、`updated_at = now()`。標準の `/sign-in/email` はこの組み合わせの行を探すため、違うとログインできない。`auth_accounts.updated_at`・`auth_sessions.updated_at` には DB の既定値がないので、DB 関数で INSERT するときは必ず値を入れる（§3.20）。
 5. コミット後にセッションを発行して Cookie に設定する。
 
 - **パスワードを忘れたとき**：管理者が同じ人に `staff_account` の招待を再発行する（メール送信サービスを契約するまでの運用）。管理者が1人だけの会社でその管理者が忘れた場合は、運用者が招待を作る。
-- 【要検証】Better Auth の独自エンドポイントから、パスワードのハッシュ関数・セッションの作成（`internalAdapter`）・Cookie の設定を使えるか、DB 関数で作ったハッシュで標準のログイン（`/sign-in/email`）が通るか（V-1）。
+- V-1 の結果（スパイク B5。ローカル）：`/sign-up/email` は `disableSignUp` で 400。独自エンドポイント `/staff-invite/accept` で `ctx.context.password.hash` のハッシュを DB 関数が保存し、標準の `/sign-in/email` が 200、誤りは 401 になった。**Next.js のサーバ上・ブラウザでは未確認**。
 
 ### 8.4 作業員の端末登録と PIN ログイン（独自プラグイン `worker-device`）
+
+**ログイン前の独自エンドポイントの CSRF 対策（D-055、スパイク §3-4）**：Better Auth 全体の Origin の確認は Cookie 付きの要求だけが対象で、Cookie を持たないログイン前の独自エンドポイント（`/worker-device/preview`・`/worker-device/activate`・`/worker-device/pin-login`、§8.3 の `/staff-invite/preview`・`/staff-invite/accept`）には効かない。標準の `/sign-in/email` と同じく、各エンドポイントに **`use: [formCsrfMiddleware]`** を付ける。付けない独自エンドポイントは別オリジンからの POST を通した（スパイク B8 の対照テスト）。
+
+**スパイクの結果（B6・B7。ローカルの PostgreSQL 16 と Better Auth 1.7.30。Next.js のサーバ上・ブラウザ・iOS は未確認）**：端末登録で利用者・端末・PIN を1トランザクションで登録し、`internalAdapter.createSession` と `setSessionCookie` で Cookie（`HttpOnly; SameSite=Lax`、https では `__Secure-` 接頭辞と `Secure`）を発行できた。DB には PIN の scrypt のハッシュと端末の秘密値の SHA-256 だけが残る。未登録の端末は正しい PIN でも 401 `DEVICE_NOT_REGISTERED`（失敗回数は増えない）。再登録で古い端末とセッションが失効する。PIN の誤りは別の接続から見ても記録がコミット済みで、10回目で 423 `PIN_LOCKED`、並行12件の誤りでも記録の取りこぼしはなかった。
 
 **初回登録・再登録**
 
@@ -1061,7 +1144,7 @@ create trigger audit_logs_no_truncate
 |---|---|
 | PIN | 数字6桁以上【初期案】（SECURITY.md §3.3.1） |
 | 弱い PIN の拒否 | 同じ数字の繰り返し（000000）、連番（123456、654321）などの禁止リスト。サーバで判定する |
-| 連続失敗 | 1人（`pin_credentials`）ごとに連続10回でロック【初期案】。解除は担当現場の職長か管理者（`private.unlock_pin`。`can_manage_worker`）。監査ログに残す |
+| 連続失敗 | **人単位**：1人（`pin_credentials`）ごとに連続10回でロック【初期案】。有効な端末は1人1台（再登録で古い端末を取り消す。§8.4）なので、結果は端末単位のロックと同じになる（ロックされた端末は正しい PIN でも入れない）。1人で複数の端末を認める場合は、ロックの単位を決め直す（スパイク §3-7）。解除は担当現場の職長か管理者（`private.unlock_pin`。`can_manage_worker` で対象が自社の人であることも確かめる。§4.3）。監査ログに残す |
 | 残り試行回数 | 表示する（SCREENS.md CM-03）。登録済み端末からしか試せないため、表示しても総当たりの助けにならない |
 | IP ごと | 60秒あたり10回程度【初期案】（SECURITY.md §5。モバイル回線は IP を共有することがあるため緩め）。プラグインのレート制限に加え、`access_attempts` でも集計する |
 | 保存 | PIN は scrypt のハッシュのみ。PIN を DB・ログ・監査ログ・エラーメッセージに出さない |
@@ -1089,15 +1172,18 @@ create trigger audit_logs_no_truncate
 | 作業員の再登録 | 古い端末の取消とセッションの削除（§8.4） |
 | 職長・管理者のパスワード再設定 | セッションの削除（§8.3） |
 
-- `app_user` は Better Auth の表に触れないため（D-045）、業務の操作に伴うセッションの削除は SECURITY DEFINER 関数 `private.revoke_user_sessions(p_member_id uuid, p_reason text)` で、業務の更新と**同じトランザクション**で行う。関数の中で、呼び出し者（`app.user_id`）が本人・管理者・`can_manage_worker(p_member_id)` のいずれかであることを確かめ、対象の `auth_sessions` を削除し、監査ログ `auth.sessions_revoked` を書く。再登録・パスワード再設定のときは `private.auth_*` の中で削除する。
+- `app_user` は Better Auth の表に触れないため（D-045）、業務の操作に伴うセッションの削除は SECURITY DEFINER 関数 `private.revoke_user_sessions(p_member_id uuid, p_reason text)` で、業務の更新と**同じトランザクション**で行う。関数は RLS の外で動く（D-052）ので、関数の中で、呼び出し者（`app.user_id`）に有効な所属があり、対象が本人（`p_member_id = my_member_id()`）か `can_manage_worker(p_member_id)`（管理者の分岐を含め、**対象が自社の人であること**を確かめる。§4.3、T0-16）を満たすことを確かめる。満たさなければ `TARGET_NOT_FOUND`（他社・担当外を区別せず、存在を漏らさない）。満たせば対象の `auth_sessions` を削除し、監査ログ `auth.sessions_revoked` を書く。再登録・パスワード再設定のときは `private.auth_*` の中で削除する。
+- `private.unlock_pin(p_member_id)` も同じく、`can_manage_worker(p_member_id)` を満たさなければ `TARGET_NOT_FOUND` とし、更新も `tenant_id = current_tenant_id()` で絞る（スパイク A4 で、他社の作業員の解除・失効が `TARGET_NOT_FOUND` になり状態が変わらないことを確認。TEST_PLAN RLS-09）。サービス層は `TARGET_NOT_FOUND` を API の 404 `NOT_FOUND` に変換する（API.md §4.5）。
 
-### 8.9 Phase 0 の認証スパイクで確かめること【要検証】
+### 8.9 Phase 0 の認証スパイクで確かめること（2026-12-18 の結果。docs/spikes/SPIKE_AUTH_RLS.md）
 
-1. Better Auth の独自プラグインからのセッション発行と Cookie の設定、内部関数の使い方（V-1）
-2. iOS のホーム画面アプリでの Cookie セッションの維持（V-2）
-3. `modelName`・`fields`・uuid の ID と Drizzle アダプター（V-3）
-4. iOS のホーム画面アプリ内での QR 読み取りと、そこからの端末登録（V-10）
-5. Vercel 連携で Neon Auth を無効にできるか（D-041-1）
+| # | 項目 | 結果 |
+|---|---|---|
+| 1 | Better Auth の独自プラグインからのセッション発行と Cookie の設定、内部関数の使い方（V-1） | **ローカルで成立**（B5・B6・B8）。Next.js のサーバ上（`next dev`／Vercel Functions）、`nextCookies`、ブラウザでは未検証 |
+| 2 | iOS のホーム画面アプリでの Cookie セッションの維持（V-2） | **未検証**（実機が必要。T0-13 の残り） |
+| 3 | `modelName`・`fields`・uuid の ID（V-3） | **内蔵アダプタでローカル成立**（B5・B6）。Drizzle アダプタは使わない（D-055）。DDL の取り込み方法は Phase 1 で決める（§3.20） |
+| 4 | iOS のホーム画面アプリ内での QR 読み取りと、そこからの端末登録（V-10） | **未検証**（実機が必要） |
+| 5 | Vercel 連携で Neon Auth を無効にできるか（D-041-1） | **未確認**（Neon 実環境が必要） |
 
 ---
 
@@ -1229,21 +1315,22 @@ create trigger audit_logs_no_truncate
 
 | # | 内容 | 時期 |
 |---|---|---|
-| V-1 | Better Auth の独自プラグイン：内部関数でのユーザー・アカウント・セッションの作成、Cookie の設定、DB の更新とセッション発行の順序（§8.3、§8.4） | Phase 0 スパイク |
-| V-2 | iOS のホーム画面アプリでの Cookie セッションの維持（§8.7、D-041-9） | Phase 0 スパイク（実機） |
-| V-3 | Better Auth のテーブル名・列名の変更と uuid の ID、Drizzle アダプターと CLI（§3.20） | Phase 0 スパイク |
-| V-4 | Neon のブランチ（プレビュー環境・テスト用）での `app_user` と権限の複製（§4.1） | Phase 1 開始時 |
-| V-5 | `withTenantTx`：プーラー経由でトランザクション内の `set_config` が正しく効き、他のリクエストに漏れないこと（並行リクエストの自動テスト）（§4.2） | Phase 1 |
+| V-1 | Better Auth の独自プラグイン：内部関数でのユーザー・アカウント・セッションの作成、Cookie の設定、DB の更新とセッション発行の順序（§8.3、§8.4） | Phase 0 スパイク：**ローカルで成立**（B5・B6）。Next.js のサーバ上・ブラウザは未検証（§8.9） |
+| V-2 | iOS のホーム画面アプリでの Cookie セッションの維持（§8.7、D-041-9） | Phase 0 スパイク（実機）：**未検証**。Phase 1 着手の条件（TASKS.md） |
+| V-3 | Better Auth のテーブル名・列名の変更と uuid の ID（§3.20） | Phase 0 スパイク：**内蔵アダプタでローカル成立**（B5・B6）。Drizzle アダプタは使わない（D-055）。CLI の出力のマイグレーションへの取り込みは Phase 1 |
+| V-4 | Neon のブランチ（プレビュー環境・テスト用）での `app_user` と権限の複製（§4.1） | **Phase 1 着手前**（Neon 実環境。スパイク §6）：未検証 |
+| V-5 | `withTenantTx`：プーラー経由でトランザクション内の `set_config` が正しく効き、他のリクエストに漏れないこと（並行リクエストの自動テスト）（§4.2） | node-postgres のプールでは**ローカルで成立**（A2）。**Neon のプーラー経由でも成立**（2026-12-20、SPIKE_NEON.md C3：並行40件で取り違え0、サーバー接続の使い回しを観測） |
 | V-6 | RLS 補助関数を使ったポリシーの性能（§4.3） | Phase 1 |
 | V-7 | `ON CONFLICT (id) DO NOTHING` と RLS の組み合わせ（§7.2） | Phase 2 |
 | V-8 | Blob の署名付きアップロード URL の発行方式、上書き不可のパスへの再送のエラーの形、iOS からの PUT（§10.3） | Phase 2 |
 | V-9 | `jsonb::text` によるハッシュの安定性（§5.4） | Phase 1（テスト）、メジャーバージョンアップ時 |
-| V-10 | iOS のホーム画面アプリ内での QR 読み取りと、そこからの端末登録（§8.4） | Phase 0 スパイク |
+| V-10 | iOS のホーム画面アプリ内での QR 読み取りと、そこからの端末登録（§8.4） | Phase 0 スパイク（実機）：**未検証**。Phase 1 着手の条件（TASKS.md） |
 | V-11 | 端末での EXIF 除去（iOS・Android 実機）（§10.5） | Phase 2 |
 
 ### 12.2 【要確認】（数値・規約・関係者）
 
-- Vercel 連携で Neon Auth を無効にできるか（D-041-1）。連携が入れる `DATABASE_URL` のロール（§4.1）
+- Vercel 連携で Neon Auth を無効にできるか（D-041-1。2026-12-20 時点で有効になっており `neon_auth` スキーマがある）。連携が入れる `DATABASE_URL` のロールは確認済み（`neondb_owner`。§4.1、D-057）
+- Neon の `neondb_owner` の属性（`rolbypassrls`・`rolsuper`・`neon_superuser` への所属）、SQL で作った `app_user`・`auth_user` が `neon_superuser` に属さないこと、スキーマを指定しない `ALTER DEFAULT PRIVILEGES … REVOKE EXECUTE ON FUNCTIONS FROM PUBLIC` が Neon でも効くこと（D-052・D-053 の構成は `neondb_owner` の BYPASSRLS の有無によらず成り立つが、記録として残す。スパイク §6）
 - データの国外（シンガポール）保存の法務確認とプライバシーポリシーでの明示（D-041-9。パイロット前）
 - Blob ストアのリージョンを作成後に変えられるか（§10.1）
 - `auth_sessions.ip_address` を保存するか、セッションの期限（Agent 09。認証用ロールの分離は D-045 で決定）
