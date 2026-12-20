@@ -469,6 +469,44 @@ async function checkPoolerSetConfig(input: NeonCheckInput, r: Redactor): Promise
   };
 }
 
+/**
+ * 一時ロールを新しい接続から削除し、pg_roles から消えたことを確かめる。
+ * CREATE の接続がまだ処理中かもしれないので、その文が終わるまで最大5秒待ってから DROP する。
+ */
+async function dropTempRole(
+  unpooledUrl: string,
+  role: string,
+  r: Redactor,
+  detail: Record<string, unknown>,
+): Promise<boolean> {
+  const dropper = newClient(unpooledUrl, { connectMs: 5_000, queryMs: 10_000 });
+  try {
+    await dropper.connect();
+    await dropper.query("set statement_timeout = '10s'");
+    await dropper.query("set lock_timeout = '5s'");
+    for (let i = 0; i < 10; i++) {
+      const { rows } = await dropper.query<{ busy: boolean }>(
+        `select exists(select 1 from pg_catalog.pg_stat_activity
+                        where pid <> pg_backend_pid() and state = 'active' and query ilike $1) as busy`,
+        [`create role ${role} %`],
+      );
+      if (!rows[0]?.busy) break;
+      await new Promise((resolve) => setTimeout(resolve, 500));
+    }
+    await dropper.query(`drop role if exists ${role}`);
+    const { rows } = await dropper.query<{ left: boolean }>(
+      "select exists(select 1 from pg_catalog.pg_roles where rolname = $1) as left",
+      [role],
+    );
+    return rows[0]?.left === false;
+  } catch (err) {
+    detail.dropError = r.error(err);
+    return false;
+  } finally {
+    await dropper.end().catch(() => undefined);
+  }
+}
+
 /** C4：SQL で作った LOGIN・NOBYPASSRLS ロールでプーラーに接続できること（一時ロールを作って最後に削除）。 */
 async function checkLoginRoleViaPooler(input: NeonCheckInput, r: Redactor, deadline: number): Promise<CheckResult> {
   const role = `sf_chk_login_${randomSuffix()}`;
@@ -481,15 +519,16 @@ async function checkLoginRoleViaPooler(input: NeonCheckInput, r: Redactor, deadl
   const timeouts: Timeouts = { connectMs: 5_000, queryMs: 10_000 };
   const admin = newClient(input.unpooledUrl, timeouts);
   let pass = false;
-  let created = false;
+  // CREATE を送った時点で立てる（応答を受け取れなくてもサーバーでは作られている可能性がある）
+  let createAttempted = false;
   try {
     await admin.connect();
     await admin.query("set statement_timeout = '10s'");
     await admin.query("set lock_timeout = '5s'");
+    createAttempted = true;
     await admin.query(
       `create role ${role} login nosuperuser nobypassrls nocreaterole nocreatedb password '${password}' valid until '${validUntil}'`,
     );
-    created = true;
     const url = new URL(input.pooledUrl);
     url.username = role;
     url.password = password;
@@ -521,18 +560,12 @@ async function checkLoginRoleViaPooler(input: NeonCheckInput, r: Redactor, deadl
   } catch (err) {
     detail.error = r.error(err);
   } finally {
-    if (created) {
-      try {
-        await admin.query(`drop role if exists ${role}`);
-        detail.dropped = true;
-      } catch (err) {
-        detail.dropped = false;
-        detail.dropError = r.error(err);
-      }
-    } else {
-      detail.dropped = "not created";
-    }
     await admin.end().catch(() => undefined);
+    if (createAttempted) {
+      detail.dropped = await dropTempRole(input.unpooledUrl, role, r, detail);
+    } else {
+      detail.dropped = "not attempted";
+    }
   }
   return {
     id: "C4",
@@ -544,7 +577,7 @@ async function checkLoginRoleViaPooler(input: NeonCheckInput, r: Redactor, deadl
 
 /** C5：既存のスキーマ・拡張（Neon Auth が DB に何か作っているか、空の DB か）。 */
 async function checkSchemas(input: NeonCheckInput, r: Redactor): Promise<CheckResult> {
-  const client = newClient(input.unpooledUrl);
+  const client = newClient(input.unpooledUrl, { connectMs: 5_000, queryMs: 10_000 });
   try {
     await client.connect();
     const schemas = await client.query<{ nspname: string; tables: string }>(
