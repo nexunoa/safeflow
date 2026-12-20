@@ -5,8 +5,11 @@ import { DB_NAME, DB_VERSION, STORE_KV, STORE_OUTBOX } from "./constants";
 import type { OutboxItem } from "./outbox";
 
 let dbPromise: Promise<IDBDatabase> | null = null;
+// 後片付け（deleteDb）の後は、裏で動いている処理が DB を作り直さないよう開かせない（ページを開き直すと解除）
+let deletedInThisPage = false;
 
 export function openDb(): Promise<IDBDatabase> {
+  if (deletedInThisPage) return Promise.reject(new Error("indexedDB was deleted in this page"));
   if (dbPromise) return dbPromise;
   dbPromise = new Promise<IDBDatabase>((resolve, reject) => {
     const req = indexedDB.open(DB_NAME, DB_VERSION);
@@ -116,6 +119,7 @@ export async function outboxUpdate(
  * （消す要求は残り、その接続が閉じたときに消える）。
  */
 export async function deleteDb(waitMs = 5_000): Promise<"deleted" | "blocked"> {
+  deletedInThisPage = true;
   const current = dbPromise;
   dbPromise = null;
   if (current) {
