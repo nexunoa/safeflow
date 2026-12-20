@@ -29,7 +29,13 @@ export class Redactor {
   addUrl(url: string): void {
     try {
       const parsed = new URL(url);
-      if (parsed.hostname) this.secrets.add(parsed.hostname);
+      if (parsed.hostname) {
+        this.secrets.add(parsed.hostname);
+        // 先頭ラベル（エンドポイント ID）も伏せる。-pooler の有無の両方
+        const label = parsed.hostname.split(".")[0] ?? "";
+        this.secrets.add(label);
+        this.secrets.add(label.replace(/-pooler$/, ""));
+      }
       if (parsed.password) {
         this.secrets.add(parsed.password);
         this.secrets.add(decodeURIComponent(parsed.password));
@@ -74,8 +80,24 @@ export function describeHost(url: string): { region: string | null; isPooler: bo
   }
 }
 
-function clientConfig(connectionString: string): ClientConfig {
-  return { connectionString, connectionTimeoutMillis: CONNECT_TIMEOUT_MS, query_timeout: QUERY_TIMEOUT_MS };
+interface Timeouts {
+  connectMs?: number;
+  queryMs?: number;
+}
+
+function clientConfig(connectionString: string, t: Timeouts = {}): ClientConfig {
+  return {
+    connectionString,
+    connectionTimeoutMillis: t.connectMs ?? CONNECT_TIMEOUT_MS,
+    query_timeout: t.queryMs ?? QUERY_TIMEOUT_MS,
+  };
+}
+
+/** 接続の非同期エラーでプロセスが落ちないよう、error リスナーを付けたクライアントを作る。 */
+function newClient(connectionString: string, t?: Timeouts): Client {
+  const client = new Client(clientConfig(connectionString, t));
+  client.on("error", () => undefined);
+  return client;
 }
 
 function median(values: number[]): number {
@@ -95,7 +117,7 @@ async function checkLatency(input: NeonCheckInput, r: Redactor): Promise<CheckRe
     ["pooled", input.pooledUrl],
     ["unpooled", input.unpooledUrl],
   ] as const) {
-    const client = new Client(clientConfig(url));
+    const client = newClient(url);
     const t0 = performance.now();
     try {
       await client.connect();
@@ -128,7 +150,7 @@ async function checkIntegrationRole(input: NeonCheckInput, r: Redactor): Promise
     ["pooled", input.pooledUrl],
     ["unpooled", input.unpooledUrl],
   ] as const) {
-    const client = new Client(clientConfig(url));
+    const client = newClient(url);
     try {
       await client.connect();
       const { rows } = await client.query<{
@@ -155,7 +177,7 @@ async function checkIntegrationRole(input: NeonCheckInput, r: Redactor): Promise
       await client.end().catch(() => undefined);
     }
   }
-  const client = new Client(clientConfig(input.unpooledUrl));
+  const client = newClient(input.unpooledUrl);
   try {
     await client.connect();
     const { rows } = await client.query(
@@ -182,28 +204,33 @@ async function checkRlsInRolledBackTx(input: NeonCheckInput, r: Redactor): Promi
   const role = `sf_chk_app_${sfx}`;
   const schema = `sf_chk_${sfx}`;
   const steps: Record<string, unknown> = {};
-  const client = new Client(clientConfig(input.pooledUrl));
+  const client = newClient(input.pooledUrl);
   let pass = true;
 
-  const step = async (name: string, fn: () => Promise<unknown>, expectErrorCode?: string): Promise<void> => {
+  interface ExpectedError {
+    code: string;
+    messageIncludes: string;
+  }
+  const step = async (name: string, fn: () => Promise<unknown>, expected?: ExpectedError): Promise<void> => {
     await client.query(`savepoint s_${name}`);
     try {
       const value = await fn();
-      if (expectErrorCode) {
+      if (expected) {
         pass = false;
-        steps[name] = { ok: false, expectedError: expectErrorCode, got: value ?? "no error" };
+        steps[name] = { ok: false, expectedError: expected, got: value ?? "no error" };
       } else {
         steps[name] = { ok: true, value: value ?? null };
       }
       await client.query(`release savepoint s_${name}`);
     } catch (err) {
       const code = (err as { code?: unknown }).code;
+      const message = err instanceof Error ? err.message : String(err);
       await client.query(`rollback to savepoint s_${name}`);
-      if (expectErrorCode && code === expectErrorCode) {
-        steps[name] = { ok: true, expectedError: expectErrorCode };
+      if (expected && code === expected.code && message.includes(expected.messageIncludes)) {
+        steps[name] = { ok: true, expectedError: expected };
       } else {
         pass = false;
-        steps[name] = { ok: false, error: r.error(err) };
+        steps[name] = { ok: false, expectedError: expected ?? null, error: r.error(err) };
       }
     }
   };
@@ -211,6 +238,10 @@ async function checkRlsInRolledBackTx(input: NeonCheckInput, r: Redactor): Promi
   try {
     await client.connect();
     await client.query("begin");
+    // 関数が途中で止まってもサーバー側でトランザクションが閉じるようにする（いずれも COMMIT はされない）
+    await client.query("set local statement_timeout = '15s'");
+    await client.query("set local lock_timeout = '5s'");
+    await client.query("set local idle_in_transaction_session_timeout = '30s'");
 
     await step("create_role", () =>
       client.query(`create role ${role} nologin nosuperuser nobypassrls nocreaterole nocreatedb`).then(() => undefined),
@@ -279,15 +310,17 @@ async function checkRlsInRolledBackTx(input: NeonCheckInput, r: Redactor): Promi
       if (!ok) throw new Error(`RLS mismatch: ${JSON.stringify(seen)}`);
       return seen;
     });
-    // app ロールのまま row_security を切って読もうとすると 42501 になること
+    // app ロールのまま row_security を切って読もうとすると、RLS による 42501 になること
     await step(
       "row_security_off_rejected",
       async () => {
+        const who = await client.query<{ u: string }>("select current_user as u");
+        if (who.rows[0]?.u !== role) throw new Error(`not running as the app role: ${who.rows[0]?.u}`);
         await client.query("set local row_security = off");
         await client.query(`select count(*) from ${schema}.items`);
         return "no error";
       },
-      "42501",
+      { code: "42501", messageIncludes: "row-level security" },
     );
     await client.query("reset role");
   } catch (err) {
@@ -299,7 +332,7 @@ async function checkRlsInRolledBackTx(input: NeonCheckInput, r: Redactor): Promi
   }
 
   // ROLLBACK 後に何も残っていないこと
-  const verify = new Client(clientConfig(input.unpooledUrl));
+  const verify = newClient(input.unpooledUrl);
   try {
     await verify.connect();
     const { rows } = await verify.query<{ role_left: boolean; schema_left: boolean }>(
@@ -310,6 +343,7 @@ async function checkRlsInRolledBackTx(input: NeonCheckInput, r: Redactor): Promi
     steps.nothing_left_after_rollback = rows[0];
     if (rows[0]?.role_left || rows[0]?.schema_left) pass = false;
   } catch (err) {
+    pass = false;
     steps.nothing_left_after_rollback = { error: r.error(err) };
   } finally {
     await verify.end().catch(() => undefined);
@@ -326,17 +360,58 @@ async function checkRlsInRolledBackTx(input: NeonCheckInput, r: Redactor): Promi
 /** C3：プーラー（PgBouncer トランザクションモード）経由の set_config(…, true) と並行リクエスト（V-5）。 */
 async function checkPoolerSetConfig(input: NeonCheckInput, r: Redactor): Promise<CheckResult> {
   const pool = new Pool({ ...clientConfig(input.pooledUrl), max: 10 });
+  pool.on("error", () => undefined);
   const total = 40;
   let mismatches = 0;
   let leaks = 0;
+  let switchedAfterCommit = 0;
+  let sessionValueSeenByOtherClients = 0;
   const errors: string[] = [];
-  const backendPids = new Set<number>();
+  // サーバー接続（pg_backend_pid）ごとに、どの pg クライアントが使ったか
+  const clientIds = new WeakMap<PoolClient, number>();
+  let nextClientId = 0;
+  const clientsByBackend = new Map<number, Set<number>>();
+  const idOf = (client: PoolClient): number => {
+    let id = clientIds.get(client);
+    if (id === undefined) {
+      id = nextClientId++;
+      clientIds.set(client, id);
+    }
+    return id;
+  };
+  const noteBackend = (pid: number | undefined, clientId: number): void => {
+    if (pid === undefined) return;
+    const set = clientsByBackend.get(pid) ?? new Set<number>();
+    set.add(clientId);
+    clientsByBackend.set(pid, set);
+  };
+
+  // 陽性対照：セッション単位（false）で設定した値は、プーラーではほかのクライアントから見えうる。
+  // 一意な名前で意味のない値を入れる（このサーバー接続が閉じるまで残るが、アプリは読まない）
+  const sessionGuc = `app.chk_session_${randomSuffix()}`;
+  let controlClientId = -1;
+  try {
+    const control = await pool.connect();
+    controlClientId = idOf(control);
+    try {
+      const { rows } = await control.query<{ pid: number }>(
+        "select set_config($1, 'session-value', false), pg_backend_pid() as pid",
+        [sessionGuc],
+      );
+      noteBackend(rows[0]?.pid, controlClientId);
+    } finally {
+      control.release();
+    }
+  } catch (err) {
+    errors.push(r.error(err));
+  }
 
   const one = async (i: number): Promise<void> => {
     const tenant = `tenant-${i}`;
     let client: PoolClient | undefined;
     try {
       client = await pool.connect();
+      const clientId = idOf(client);
       await client.query("begin");
       await client.query("select set_config('app.tenant_id', $1, true)", [tenant]);
       await client.query("select pg_sleep($1)", [(i % 5) * 0.01]);
@@ -345,11 +420,17 @@ async function checkPoolerSetConfig(input: NeonCheckInput, r: Redactor): Promise
       );
       await client.query("commit");
       if (rows[0]?.v !== tenant) mismatches++;
-      if (rows[0]) backendPids.add(rows[0].pid);
+      noteBackend(rows[0]?.pid, clientId);
       // トランザクションの外（別のサーバー接続かもしれない）で値が残っていないこと
-      const after = await client.query<{ v: string | null }>("select current_setting('app.tenant_id', true) as v");
-      const leftover = after.rows[0]?.v;
-      if (leftover !== null && leftover !== undefined && leftover !== "") leaks++;
+      const after = await client.query<{ v: string | null; s: string | null; pid: number }>(
+        "select current_setting('app.tenant_id', true) as v, current_setting($1, true) as s, pg_backend_pid() as pid",
+        [sessionGuc],
+      );
+      const a = after.rows[0];
+      noteBackend(a?.pid, clientId);
+      if (a && a.pid !== rows[0]?.pid) switchedAfterCommit++;
+      if (a?.v !== null && a?.v !== undefined && a.v !== "") leaks++;
+      if (a?.s === "session-value" && clientId !== controlClientId) sessionValueSeenByOtherClients++;
     } catch (err) {
       errors.push(r.error(err));
       await client?.query("rollback").catch(() => undefined);
@@ -363,36 +444,64 @@ async function checkPoolerSetConfig(input: NeonCheckInput, r: Redactor): Promise
   } finally {
     await pool.end().catch(() => undefined);
   }
-  const pass = mismatches === 0 && leaks === 0 && errors.length === 0;
+  const sharedBackends = [...clientsByBackend.values()].filter((set) => set.size >= 2).length;
+  const multiplexingObserved = sharedBackends > 0 || switchedAfterCommit > 0;
+  const failed = mismatches > 0 || leaks > 0 || errors.length > 0;
   return {
     id: "C3",
     title: "プーラー経由の set_config(…, true)：並行40トランザクションで取り違え・持ち越しがないこと",
-    status: pass ? "pass" : "fail",
-    detail: { total, mismatches, leaks, errors: errors.slice(0, 5), distinctServerBackends: backendPids.size },
+    status: failed ? "fail" : multiplexingObserved ? "pass" : "info",
+    detail: {
+      total,
+      mismatches,
+      leaks,
+      errors: errors.slice(0, 5),
+      pgClients: nextClientId,
+      distinctServerBackends: clientsByBackend.size,
+      // 2つ以上の pg クライアントに使われたサーバー接続の数（0 ならプーラーの使い回しを観測できていない）
+      sharedBackends,
+      // COMMIT 後の問い合わせが、トランザクション中と別のサーバー接続で動いた件数
+      switchedAfterCommit,
+      // 陽性対照：セッション単位の値が別の pg クライアントから見えた件数（>0 ならプーラーで共有されている証拠）
+      sessionValueSeenByOtherClients,
+      note: multiplexingObserved ? null : "サーバー接続の使い回しを観測できず判定不能",
+    },
   };
 }
 
 /** C4：SQL で作った LOGIN・NOBYPASSRLS ロールでプーラーに接続できること（一時ロールを作って最後に削除）。 */
-async function checkLoginRoleViaPooler(input: NeonCheckInput, r: Redactor): Promise<CheckResult> {
+async function checkLoginRoleViaPooler(input: NeonCheckInput, r: Redactor, deadline: number): Promise<CheckResult> {
   const role = `sf_chk_login_${randomSuffix()}`;
   // base64url（英数字と - _）だけなので SQL の文字列リテラルに安全に入る。約192ビット
   const password = randomBytes(24).toString("base64url");
   r.addSecret(password);
-  const detail: Record<string, unknown> = { role };
-  const admin = new Client(clientConfig(input.unpooledUrl));
+  // 万一 DROP できなかったときの多層防御（10分でパスワードが無効になる）
+  const validUntil = new Date(Date.now() + 10 * 60 * 1000).toISOString();
+  const detail: Record<string, unknown> = { role, validUntil };
+  const timeouts: Timeouts = { connectMs: 5_000, queryMs: 10_000 };
+  const admin = newClient(input.unpooledUrl, timeouts);
   let pass = false;
+  let created = false;
   try {
     await admin.connect();
+    await admin.query("set statement_timeout = '10s'");
+    await admin.query("set lock_timeout = '5s'");
     await admin.query(
-      `create role ${role} login nosuperuser nobypassrls nocreaterole nocreatedb password '${password}'`,
+      `create role ${role} login nosuperuser nobypassrls nocreaterole nocreatedb password '${password}' valid until '${validUntil}'`,
     );
-    detail.created = true;
+    created = true;
     const url = new URL(input.pooledUrl);
     url.username = role;
     url.password = password;
     let lastError: unknown;
-    for (let attempt = 1; attempt <= 3 && !pass; attempt++) {
-      const client = new Client(clientConfig(url.toString()));
+    for (let attempt = 1; attempt <= 2 && !pass; attempt++) {
+      // DROP のための時間（15秒）を残す
+      if (Date.now() > deadline - 15_000) {
+        detail.stoppedForDeadline = true;
+        break;
+      }
+      if (attempt > 1) await new Promise((resolve) => setTimeout(resolve, 1000));
+      const client = newClient(url.toString(), timeouts);
       try {
         await client.connect();
         const { rows } = await client.query<{ current_user: string; rolbypassrls: boolean; rolsuper: boolean }>(
@@ -404,7 +513,6 @@ async function checkLoginRoleViaPooler(input: NeonCheckInput, r: Redactor): Prom
         pass = rows[0]?.current_user === role && rows[0]?.rolbypassrls === false && rows[0]?.rolsuper === false;
       } catch (err) {
         lastError = err;
-        await new Promise((resolve) => setTimeout(resolve, 1000));
       } finally {
         await client.end().catch(() => undefined);
       }
@@ -413,12 +521,16 @@ async function checkLoginRoleViaPooler(input: NeonCheckInput, r: Redactor): Prom
   } catch (err) {
     detail.error = r.error(err);
   } finally {
-    try {
-      await admin.query(`drop role if exists ${role}`);
-      detail.dropped = true;
-    } catch (err) {
-      detail.dropped = false;
-      detail.dropError = r.error(err);
+    if (created) {
+      try {
+        await admin.query(`drop role if exists ${role}`);
+        detail.dropped = true;
+      } catch (err) {
+        detail.dropped = false;
+        detail.dropError = r.error(err);
+      }
+    } else {
+      detail.dropped = "not created";
     }
     await admin.end().catch(() => undefined);
   }
@@ -432,7 +544,7 @@ async function checkLoginRoleViaPooler(input: NeonCheckInput, r: Redactor): Prom
 
 /** C5：既存のスキーマ・拡張（Neon Auth が DB に何か作っているか、空の DB か）。 */
 async function checkSchemas(input: NeonCheckInput, r: Redactor): Promise<CheckResult> {
-  const client = new Client(clientConfig(input.unpooledUrl));
+  const client = newClient(input.unpooledUrl);
   try {
     await client.connect();
     const schemas = await client.query<{ nspname: string; tables: string }>(
@@ -464,18 +576,44 @@ async function checkSchemas(input: NeonCheckInput, r: Redactor): Promise<CheckRe
   }
 }
 
+/** 全体の締切。route.ts の maxDuration（120秒）より十分前に終える。 */
+const TOTAL_BUDGET_MS = 90_000;
+/** C4（一時 LOGIN ロールの作成と削除）を始めてよい最後の時点。 */
+const C4_START_LIMIT_MS = 50_000;
+
 export async function runNeonChecks(input: NeonCheckInput): Promise<CheckResult[]> {
+  const startedAt = Date.now();
+  const deadline = startedAt + TOTAL_BUDGET_MS;
   const r = new Redactor();
   r.addUrl(input.pooledUrl);
   r.addUrl(input.unpooledUrl);
+  const viaPooler = describeHost(input.pooledUrl).isPooler;
   // 順番に実行する（C0 の1回目の接続でコンピュートの起動時間を測るため、最初に置く）
   const results: CheckResult[] = [];
   results.push(await checkLatency(input, r));
   results.push(await checkIntegrationRole(input, r));
   results.push(await checkRlsInRolledBackTx(input, r));
   results.push(await checkPoolerSetConfig(input, r));
-  results.push(await checkLoginRoleViaPooler(input, r));
+  if (Date.now() - startedAt < C4_START_LIMIT_MS) {
+    results.push(await checkLoginRoleViaPooler(input, r, deadline));
+  } else {
+    results.push({
+      id: "C4",
+      title: "SQL で作った LOGIN・NOBYPASSRLS ロールでプーラーに接続できること",
+      status: "info",
+      detail: { skipped: `C0〜C3 に ${Math.round((Date.now() - startedAt) / 1000)} 秒かかったため、ロールを残さないよう実行しなかった` },
+    });
+  }
   results.push(await checkSchemas(input, r));
+  // C2〜C4 はプーラー経由であることが前提。接続文字列がプーラーでなければ合格にしない
+  if (!viaPooler) {
+    for (const result of results) {
+      if (["C2", "C3", "C4"].includes(result.id) && result.status === "pass") {
+        result.status = "fail";
+        result.detail = { ...result.detail, notViaPooler: "DATABASE_URL がプーラー（-pooler）ではない" };
+      }
+    }
+  }
   // 念のため、結果全体からも伏せ字漏れを除く
   return JSON.parse(r.redact(JSON.stringify(results))) as CheckResult[];
 }
