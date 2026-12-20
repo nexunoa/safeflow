@@ -1,0 +1,111 @@
+// 端末内の保存（IndexedDB を生の API で使う）。ブラウザでだけ呼ぶ。
+// Service Worker（_lib/sw-source.ts）も同じ DB・ストアを開くので、作り方（onupgradeneeded）をそろえること。
+
+import { DB_NAME, DB_VERSION, STORE_KV, STORE_OUTBOX } from "./constants";
+import type { OutboxItem } from "./outbox";
+
+let dbPromise: Promise<IDBDatabase> | null = null;
+
+export function openDb(): Promise<IDBDatabase> {
+  if (dbPromise) return dbPromise;
+  dbPromise = new Promise<IDBDatabase>((resolve, reject) => {
+    const req = indexedDB.open(DB_NAME, DB_VERSION);
+    req.onupgradeneeded = () => {
+      const db = req.result;
+      if (!db.objectStoreNames.contains(STORE_KV)) db.createObjectStore(STORE_KV);
+      if (!db.objectStoreNames.contains(STORE_OUTBOX)) {
+        db.createObjectStore(STORE_OUTBOX, { keyPath: "client_uuid" });
+      }
+    };
+    req.onsuccess = () => {
+      const db = req.result;
+      db.onversionchange = () => {
+        db.close();
+        dbPromise = null;
+      };
+      db.onclose = () => {
+        dbPromise = null;
+      };
+      resolve(db);
+    };
+    req.onerror = () => {
+      dbPromise = null;
+      reject(req.error);
+    };
+    req.onblocked = () => {
+      dbPromise = null;
+      reject(new Error("indexedDB open blocked"));
+    };
+  });
+  return dbPromise;
+}
+
+function run<T>(
+  storeName: string,
+  mode: IDBTransactionMode,
+  body: (store: IDBObjectStore) => IDBRequest<T> | void,
+): Promise<T | undefined> {
+  return openDb().then(
+    (db) =>
+      new Promise<T | undefined>((resolve, reject) => {
+        const tx = db.transaction(storeName, mode);
+        const req = body(tx.objectStore(storeName));
+        tx.oncomplete = () => resolve(req ? req.result : undefined);
+        tx.onerror = () => reject(tx.error);
+        tx.onabort = () => reject(tx.error ?? new Error("transaction aborted"));
+      }),
+  );
+}
+
+export async function kvGet<T>(key: string): Promise<T | undefined> {
+  return (await run<T>(STORE_KV, "readonly", (s) => s.get(key))) as
+    | T
+    | undefined;
+}
+
+export async function kvSet(key: string, value: unknown): Promise<void> {
+  await run(STORE_KV, "readwrite", (s) => {
+    s.put(value, key);
+  });
+}
+
+/** 読み出しと書き込みを1つのトランザクションで行う（同時に起動したタブ・SW と上書きし合わない） */
+export async function kvUpdate<T>(
+  key: string,
+  update: (current: T | undefined) => T,
+): Promise<T> {
+  let next: T | undefined;
+  await run(STORE_KV, "readwrite", (s) => {
+    const req = s.get(key);
+    req.onsuccess = () => {
+      next = update(req.result as T | undefined);
+      s.put(next, key);
+    };
+  });
+  return next as T;
+}
+
+export async function outboxAdd(item: OutboxItem): Promise<void> {
+  await run(STORE_OUTBOX, "readwrite", (s) => {
+    s.add(item);
+  });
+}
+
+export async function outboxGetAll(): Promise<OutboxItem[]> {
+  return (
+    (await run<OutboxItem[]>(STORE_OUTBOX, "readonly", (s) => s.getAll())) ?? []
+  );
+}
+
+export async function outboxUpdate(
+  clientUuid: string,
+  update: (current: OutboxItem) => OutboxItem,
+): Promise<void> {
+  await run(STORE_OUTBOX, "readwrite", (s) => {
+    const req = s.get(clientUuid);
+    req.onsuccess = () => {
+      const current = req.result as OutboxItem | undefined;
+      if (current) s.put(update(current));
+    };
+  });
+}
