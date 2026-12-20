@@ -1,6 +1,6 @@
 // アイコン（192px・512px の PNG）。next/og の ImageResponse で生成する（確認用）。
 import { ImageResponse } from "next/og";
-import { isProductionDeployment, notFoundResponse } from "../../_lib/http";
+import { isDeviceCheckEnabled, notFoundResponse } from "../../_lib/http";
 
 export const dynamic = "force-dynamic";
 
@@ -13,7 +13,7 @@ export async function GET(
   _request: Request,
   ctx: RouteContext<"/spike/device-check/icon/[size]">,
 ): Promise<Response> {
-  if (isProductionDeployment()) return notFoundResponse();
+  if (!isDeviceCheckEnabled()) return notFoundResponse();
   const px = SIZES.get((await ctx.params).size);
   if (!px) return notFoundResponse();
   return new ImageResponse(

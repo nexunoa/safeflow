@@ -6,6 +6,7 @@ import {
   parseEchoRequest,
   pendingInOrder,
   summarizeOutbox,
+  type OutboxItem,
 } from "./outbox";
 
 const UUID = "0f8fad5b-d9cb-469f-a165-70867728950e";
@@ -89,6 +90,53 @@ describe("送信キューの状態遷移", () => {
     expect(
       applySendOutcome(sent, { kind: "failed", reason: "network" }, T2, "manual"),
     ).toBe(sent);
+  });
+});
+
+describe("Background Sync で送れたときの画面の有無", () => {
+  test("Service Worker が送れたときだけ、画面が開いていたかを残す", () => {
+    const closed = applySendOutcome(
+      createOutboxItem(UUID, T0),
+      { kind: "acknowledged", received_at: T1.toISOString() },
+      T1,
+      "background_sync",
+      false,
+    );
+    expect(closed.sent_window_open).toBe(false);
+    // ページが送ったときは null
+    const byPage = applySendOutcome(
+      createOutboxItem(UUID, T0),
+      { kind: "acknowledged", received_at: T1.toISOString() },
+      T1,
+      "immediate",
+    );
+    expect(byPage.sent_window_open).toBeNull();
+    // 送れなかったときは残さない
+    const failed = applySendOutcome(
+      createOutboxItem(UUID, T0),
+      { kind: "failed", reason: "network" },
+      T1,
+      "background_sync",
+      false,
+    );
+    expect(failed.sent_window_open).toBeNull();
+  });
+
+  test("画面を閉じていた件数と開いていた件数を分けて数え、確かめられなかったものは数えない", () => {
+    const ack = { kind: "acknowledged", received_at: T1.toISOString() } as const;
+    const ids = [1, 2, 3, 4, 5, 6].map((n) => `00000000-0000-4000-8000-00000000000${n}`);
+    const closedA = applySendOutcome(createOutboxItem(ids[0], T0), ack, T1, "background_sync", false);
+    const closedB = applySendOutcome(createOutboxItem(ids[1], T0), ack, T1, "background_sync", false);
+    const open = applySendOutcome(createOutboxItem(ids[2], T0), ack, T1, "background_sync", true);
+    const unknown = applySendOutcome(createOutboxItem(ids[3], T0), ack, T1, "background_sync", null);
+    // この項目が無い古い記録
+    const legacy: OutboxItem = { ...applySendOutcome(createOutboxItem(ids[4], T0), ack, T1, "background_sync") };
+    delete legacy.sent_window_open;
+    const byPage = applySendOutcome(createOutboxItem(ids[5], T0), ack, T1, "online_event", null);
+    const summary = summarizeOutbox([closedA, closedB, open, unknown, legacy, byPage]);
+    expect(summary.sent_via.background_sync).toBe(5);
+    expect(summary.background_sync_window_closed).toBe(2);
+    expect(summary.background_sync_window_open).toBe(1);
   });
 });
 
@@ -184,6 +232,9 @@ describe("件数のまとめ", () => {
       manual: 0,
       background_sync: 1,
     });
+    // 画面の有無を確かめていない（null）ので、どちらにも数えない
+    expect(summary.background_sync_window_closed).toBe(0);
+    expect(summary.background_sync_window_open).toBe(0);
     expect(pendingInOrder([d, c, b, a]).map((i) => i.client_uuid)).toEqual([
       a.client_uuid,
       d.client_uuid,

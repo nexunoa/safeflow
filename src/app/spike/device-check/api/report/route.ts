@@ -2,7 +2,7 @@
 // IP・ヘッダー・受け取った JSON そのものはログに出さない。
 import {
   environmentLabel,
-  isProductionDeployment,
+  isDeviceCheckEnabled,
   jsonResponse,
   notFoundResponse,
   readJsonBody,
@@ -12,7 +12,7 @@ import { REPORT_MAX_BYTES, validateReport } from "../../_lib/report";
 export const dynamic = "force-dynamic";
 
 export async function POST(request: Request): Promise<Response> {
-  if (isProductionDeployment()) return notFoundResponse();
+  if (!isDeviceCheckEnabled()) return notFoundResponse();
   const body = await readJsonBody(request, REPORT_MAX_BYTES);
   if (!body.ok) {
     console.log("[device-check] report rejected:", body.error);

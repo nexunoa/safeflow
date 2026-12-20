@@ -1,5 +1,5 @@
 import { describe, expect, test } from "vitest";
-import { msSincePrevious, nextLaunchRecord } from "./records";
+import { latestTimestamp, msSincePrevious, nextLaunchRecord } from "./records";
 
 const T0 = new Date("2026-12-18T00:00:00.000Z");
 const T1 = new Date("2026-12-19T06:00:00.000Z");
@@ -31,5 +31,18 @@ describe("起動の記録", () => {
       offline_count: 1,
     });
     expect(msSincePrevious(r3)).toBe(24 * 3_600_000);
+  });
+});
+
+describe("最も新しい時刻", () => {
+  test("null・読めない値を除いて最も新しいものを返す", () => {
+    expect(
+      latestTimestamp([T1.toISOString(), null, "x", undefined, T2.toISOString(), T0.toISOString()]),
+    ).toBe(T2.toISOString());
+  });
+
+  test("1つも無ければ null", () => {
+    expect(latestTimestamp([])).toBeNull();
+    expect(latestTimestamp([null, undefined, ""])).toBeNull();
   });
 });

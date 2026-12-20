@@ -136,3 +136,19 @@ export interface SyncRecord {
   at: string;
   registered: boolean;
 }
+
+/** 時刻（ISO）のうち最も新しいもの。null・読めない値は無視する。1つも無ければ null */
+export function latestTimestamp(
+  values: readonly (string | null | undefined)[],
+): string | null {
+  let latest: string | null = null;
+  let latestMs = -Infinity;
+  for (const value of values) {
+    if (!value) continue;
+    const ms = Date.parse(value);
+    if (Number.isNaN(ms) || ms <= latestMs) continue;
+    latest = value;
+    latestMs = ms;
+  }
+  return latest;
+}

@@ -1,6 +1,6 @@
 // @vitest-environment node
 import { afterEach, describe, expect, test, vi } from "vitest";
-import { environmentLabel, isProductionDeployment, readJsonBody } from "./http";
+import { environmentLabel, isDeviceCheckEnabled, readJsonBody } from "./http";
 
 afterEach(() => {
   vi.unstubAllEnvs();
@@ -14,16 +14,22 @@ function post(body: BodyInit | null, headers: Record<string, string> = {}) {
   });
 }
 
-describe("本番では動かさない", () => {
-  test("VERCEL_ENV=production のときだけ本番とみなす", () => {
-    vi.stubEnv("VERCEL_ENV", "production");
-    expect(isProductionDeployment()).toBe(true);
-    vi.stubEnv("VERCEL_ENV", "preview");
-    expect(isProductionDeployment()).toBe(false);
-    expect(environmentLabel()).toBe("preview");
-    vi.stubEnv("VERCEL_ENV", undefined);
-    expect(isProductionDeployment()).toBe(false);
-    expect(environmentLabel()).toBe("local");
+describe("動かす環境（許可する環境だけを挙げる）", () => {
+  test.each<[string | undefined, boolean, "preview" | "local"]>([
+    // ローカル（next dev・next start）は VERCEL_ENV が未設定
+    [undefined, true, "local"],
+    ["preview", true, "preview"],
+    // Vercel 上のほかの環境は 404
+    ["production", false, "local"],
+    ["development", false, "local"],
+    // 知らない値・空文字・大文字違いも動かさない
+    ["staging", false, "local"],
+    ["", false, "local"],
+    ["Preview", false, "local"],
+  ])("VERCEL_ENV=%j → 動かす %s", (value, enabled, label) => {
+    vi.stubEnv("VERCEL_ENV", value);
+    expect(isDeviceCheckEnabled()).toBe(enabled);
+    expect(environmentLabel()).toBe(label);
   });
 });
 

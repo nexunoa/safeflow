@@ -1,8 +1,8 @@
 // 端末の確認用ページの表示部品（使い捨て。本番のコードではない）。
-// 上から順に 1〜9 の項目を並べるだけ。状態は記号（✓ ✗ ―）と文字で示し、色だけに頼らない。
+// 上から順に 1〜10 の項目を並べるだけ。状態は記号（✓ ✗ ―）と文字で示し、色だけに頼らない。
 
 import type { ReactNode } from "react";
-import type { CookieCheck, Snapshot } from "./_lib/device";
+import type { ClearResult, CookieCheck, Snapshot } from "./_lib/device";
 import {
   formatBytes,
   formatDuration,
@@ -10,7 +10,12 @@ import {
   formatTimestampWithAgo,
 } from "./_lib/format";
 import { summarizeOutbox, type OutboxItem, type SendVia } from "./_lib/outbox";
-import { msSincePrevious, type DisplayMode, type QrResult } from "./_lib/records";
+import {
+  latestTimestamp,
+  msSincePrevious,
+  type DisplayMode,
+  type QrResult,
+} from "./_lib/records";
 
 // ---- 表示用の部品 ----
 
@@ -73,18 +78,21 @@ function ActionButton({
   onClick,
   disabled,
   primary = false,
+  danger = false,
   children,
 }: {
   onClick: () => void;
   disabled?: boolean;
   primary?: boolean;
+  /** データを消す操作（赤） */
+  danger?: boolean;
   children: ReactNode;
 }) {
   const base =
     "w-full rounded-lg px-4 font-bold focus-visible:outline focus-visible:outline-[3px] focus-visible:outline-offset-2 focus-visible:outline-[#1E40AF] disabled:border-[#4B5563] disabled:bg-[#E5E7EB] disabled:text-[#4B5563]";
   const look = primary
-    ? "min-h-16 bg-[#1E40AF] text-xl text-white"
-    : "min-h-14 border-2 border-[#1E40AF] bg-white text-lg text-[#1E40AF]";
+    ? `min-h-16 text-xl text-white ${danger ? "bg-[#991B1B]" : "bg-[#1E40AF]"}`
+    : `min-h-14 border-2 bg-white text-lg ${danger ? "border-[#991B1B] text-[#991B1B]" : "border-[#1E40AF] text-[#1E40AF]"}`;
   return (
     <button type="button" onClick={onClick} disabled={disabled} className={`${base} ${look}`}>
       {children}
@@ -159,6 +167,27 @@ const QR_TEXT: Record<QrResult, [Mark, string]> = {
   error: ["no", "読み取りでエラー"],
 };
 
+function cookieCheckText(check: CookieCheck, now: Date): string {
+  const at = formatTimestamp(check.at, now);
+  switch (check.state) {
+    case "checking":
+      return "確認中…";
+    case "offline":
+      return `いまは確認できません（圏外・${at}）`;
+    case "unreachable":
+      return `いまは確認できません（つながりません・${at}）`;
+    case "failed":
+      return `いまは確認できません（送信先のエラー・${at}）`;
+    case "absent":
+      return `ありません（確認 ${at}）`;
+    case "present": {
+      const p = check.probe;
+      const age = p?.age_ms != null ? formatDuration(p.age_ms) : "―";
+      return `あります（発行 ${formatTimestamp(p?.issued_at ?? null, now)}・発行から ${age}・ID ${p?.id_prefix ?? "―"}・確認 ${at}）`;
+    }
+  }
+}
+
 export function Contents({
   snap,
   now,
@@ -196,17 +225,32 @@ export function Contents({
   const viaUsed = (Object.keys(VIA_TEXT) as SendVia[]).filter(
     (v) => summary.sent_via[v] > 0,
   );
+  const cookieReached = cookieCheck.state === "present" || cookieCheck.state === "absent";
+  // サーバーの応答を受け取れた時刻（送信キュー・結果の送信・Cookie の確認）のうち最も新しいもの
+  const lastReachedAt = latestTimestamp([
+    summary.last_sent_at,
+    report?.last_sent_at,
+    cookie?.checked_at,
+    cookieReached ? cookieCheck.at : null,
+  ]);
 
   return (
     <>
       <p className="text-base">
         テスト ID：<span className="font-mono break-all">{snap.testId}</span>
       </p>
+      <p className="text-lg font-bold" data-testid="loaded-at">
+        確認した時刻：{formatTimestampWithAgo(snap.loaded_at, now)}
+      </p>
 
       <Section num={1} title="端末と表示">
         <Row mark={modeMark} label="表示">{modeText}</Row>
-        <Row mark={env.online ? "yes" : "no"} label="通信（ブラウザの表示）">
-          {env.online ? "つながっている" : "圏外"}
+        {/* ブラウザの「つながっている」は実際に届くことを意味しないので ✓ にしない */}
+        <Row mark={env.online ? "none" : "no"} label="通信">
+          <span className="block">ブラウザの表示：{env.online ? "つながっている" : "圏外"}</span>
+          <span className="block">
+            最後にサーバーに届いた時刻：{formatTimestampWithAgo(lastReachedAt, now)}
+          </span>
         </Row>
         <Row
           mark={env.sw_controlled ? "yes" : "no"}
@@ -248,7 +292,6 @@ export function Contents({
         <Row mark="none" label="ブラウザ（UA）">
           <span className="text-base">{env.ua}</span>
         </Row>
-        <Note>確認した時刻：{formatTimestamp(now.toISOString(), now)}</Note>
       </Section>
 
       <Section num={2} title="保存の固定">
@@ -305,6 +348,16 @@ export function Contents({
         <Row mark="none" label="最後に送れた時刻">
           {formatTimestamp(summary.last_sent_at, now)}
         </Row>
+        <Row
+          mark={summary.background_sync_window_closed > 0 ? "yes" : "none"}
+          label="Background Sync で送れた件数"
+        >
+          <span className="block">画面を閉じた状態で {summary.background_sync_window_closed}件</span>
+          <span className="block">画面が開いていた状態で {summary.background_sync_window_open}件</span>
+        </Row>
+        <Note>
+          画面を閉じた状態で送れた件数が増えれば、Background Sync が働いています（ホームボタンで裏に回しただけの画面は「開いていた」に数えます）。
+        </Note>
         {sync && (
           <Row mark={sync.registered ? "yes" : "no"} label="Background Sync の予約">
             {sync.registered
@@ -343,22 +396,21 @@ export function Contents({
       <Section num={5} title="Cookie（ログイン維持の確認用）">
         <Row
           mark={
-            cookieCheck === "present" ? "yes" : cookieCheck === "absent" ? "no" : "none"
+            cookieCheck.state === "present"
+              ? "yes"
+              : cookieCheck.state === "absent"
+                ? "no"
+                : "none"
           }
           label="テスト用の Cookie"
         >
-          {cookieCheck === "checking"
-            ? "確認中…"
-            : cookieCheck === "offline"
-              ? "いまは確認できません（圏外）"
-              : cookieCheck === "unreachable"
-                ? "いまは確認できません（つながりません）"
-                : cookieCheck === "failed"
-                ? "いまは確認できません（送信先のエラー）"
-                : cookieCheck === "absent"
-                  ? "ありません"
-                  : `あります（発行 ${formatTimestamp(cookie?.issued_at ?? null, now)}・発行から ${cookie?.age_ms != null ? formatDuration(cookie.age_ms) : "―"}・ID ${cookie?.id_prefix ?? "―"}）`}
+          {cookieCheckText(cookieCheck, now)}
         </Row>
+        {cookieCheck.save_error && (
+          <Row mark="no" label="確認の結果の保存" tone="danger">
+            サーバーには確かめられましたが、端末に保存できませんでした（{cookieCheck.save_error}）
+          </Row>
+        )}
         {cookie && (
           <Note>
             前回確認できた時刻：{formatTimestamp(cookie.checked_at, now)}（
@@ -391,7 +443,7 @@ export function Contents({
           {launches.offline_count}回
         </Row>
         <Note>
-          電波のある所で一度開いた後、機内モードにして開き直してください。このページが出れば確認できています。
+          電波のある所で一度開いた後、機内モードにして開き直してください。開き直した後に「圏外で起動した回数」が増えていれば確認できています（ページが出るだけでは、ネットから読み込めた場合と区別できません）。
         </Note>
       </Section>
 
@@ -464,5 +516,115 @@ export function Contents({
         </Note>
       </Section>
     </>
+  );
+}
+
+// ---- 後片付け ----
+
+const CLEAR_SW_TEXT: Record<ClearResult["service_worker"], [Mark, string]> = {
+  unregistered: ["yes", "登録を解除しました"],
+  not_registered: ["none", "登録はありませんでした"],
+  unsupported: ["none", "この端末では使えません"],
+  failed: ["no", "解除できませんでした"],
+};
+
+const CLEAR_IDB_TEXT: Record<ClearResult["indexed_db"], [Mark, string]> = {
+  deleted: ["yes", "消しました"],
+  blocked: ["no", "まだ消えていません（ほかのタブ・画面で開いています。閉じると消えます）"],
+  failed: ["no", "消せませんでした"],
+};
+
+const CLEAR_COOKIE_TEXT: Record<ClearResult["cookie"], [Mark, string]> = {
+  deleted: ["yes", "消しました"],
+  offline: ["no", "消せませんでした（圏外）。電波のある所でもう一度押してください"],
+  unreachable: ["no", "消せませんでした（つながりません）。もう一度押してください"],
+  failed: ["no", "消せませんでした（送信先のエラー）"],
+};
+
+function ClearResultRows({ result, now }: { result: ClearResult; now: Date }) {
+  const [swMark, swText] = CLEAR_SW_TEXT[result.service_worker];
+  const [idbMark, idbText] = CLEAR_IDB_TEXT[result.indexed_db];
+  const [cookieMark, cookieText] = CLEAR_COOKIE_TEXT[result.cookie];
+  return (
+    <>
+      <p className="text-lg font-bold" role="status">
+        データを消しました（{formatTimestamp(result.at, now)}）。結果：
+      </p>
+      <Row mark={swMark} label="Service Worker">
+        {swText}
+      </Row>
+      <Row
+        mark={result.caches === "deleted" ? "yes" : result.caches === "failed" ? "no" : "none"}
+        label="端末に保存したページ"
+      >
+        {result.caches === "deleted"
+          ? `消しました（${result.caches_deleted}件）`
+          : result.caches === "failed"
+            ? "消せませんでした"
+            : "この端末では使えません"}
+      </Row>
+      <Row mark={idbMark} label="端末内の保存（IndexedDB）">
+        {idbText}
+      </Row>
+      <Row mark={cookieMark} label="テスト用の Cookie">
+        {cookieText}
+      </Row>
+    </>
+  );
+}
+
+export function ClearSection({
+  stage,
+  result,
+  now,
+  busy,
+  isBusy,
+  onAsk,
+  onCancel,
+  onConfirm,
+  onReload,
+}: {
+  stage: "idle" | "confirm";
+  result: ClearResult | null;
+  now: Date;
+  busy: string | null;
+  isBusy: boolean;
+  onAsk: () => void;
+  onCancel: () => void;
+  onConfirm: () => void;
+  onReload: () => void;
+}) {
+  return (
+    <Section num={10} title="後片付け">
+      {result && (
+        <div className="flex flex-col" data-testid="clear-result">
+          <ClearResultRows result={result} now={now} />
+          <Note>電波のある所で開き直すと、新しいテスト ID で初めから始まります。</Note>
+          <div className="pt-2">
+            <ActionButton onClick={onReload} disabled={isBusy}>
+              ページを開き直す
+            </ActionButton>
+          </div>
+        </div>
+      )}
+      {stage === "confirm" ? (
+        <div className="flex flex-col gap-4 rounded-lg border-2 border-[#991B1B] p-3">
+          <p className="text-lg font-bold">
+            この端末のテスト用のデータ（テスト ID・起動の記録・未送信を含む送信キュー・保存したページ・テスト用の Cookie）を消します。元に戻せません。
+          </p>
+          {/* 2回押しで消えないよう、最初のボタンの位置には説明文を置き、「消す」はいちばん下に離す */}
+          <ActionButton onClick={onCancel} disabled={isBusy}>
+            やめる
+          </ActionButton>
+          <ActionButton primary danger onClick={onConfirm} disabled={isBusy}>
+            消す
+          </ActionButton>
+        </div>
+      ) : (
+        <ActionButton danger onClick={onAsk} disabled={isBusy}>
+          {busy === "clear" ? "消しています…" : "この確認用アプリのデータを消す"}
+        </ActionButton>
+      )}
+    </Section>
   );
 }

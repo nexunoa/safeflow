@@ -109,3 +109,31 @@ export async function outboxUpdate(
     };
   });
 }
+
+/**
+ * DB を消す（後片付け用）。このページの接続は先に閉じる。
+ * ほかの画面・Service Worker が開いたままだと消えずに待つので、waitMs で待つのをやめて "blocked" を返す
+ * （消す要求は残り、その接続が閉じたときに消える）。
+ */
+export async function deleteDb(waitMs = 5_000): Promise<"deleted" | "blocked"> {
+  const current = dbPromise;
+  dbPromise = null;
+  if (current) {
+    await current.then((db) => db.close()).catch(() => undefined);
+  }
+  return new Promise((resolve, reject) => {
+    let timer: ReturnType<typeof setTimeout> | null = null;
+    const req = indexedDB.deleteDatabase(DB_NAME);
+    req.onsuccess = () => {
+      if (timer !== null) clearTimeout(timer);
+      resolve("deleted");
+    };
+    req.onerror = () => {
+      if (timer !== null) clearTimeout(timer);
+      reject(req.error ?? new Error("indexedDB delete failed"));
+    };
+    req.onblocked = () => {
+      if (timer === null) timer = setTimeout(() => resolve("blocked"), waitMs);
+    };
+  });
+}

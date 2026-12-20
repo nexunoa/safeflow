@@ -2,7 +2,7 @@
 // 受け取った client_uuid と受信時刻を返す。同じ client_uuid を何度送っても同じ形で応答するので、
 // 端末は「この ID はサーバに届いた」と判断でき、再送しても二重にはならない。
 import {
-  isProductionDeployment,
+  isDeviceCheckEnabled,
   jsonResponse,
   notFoundResponse,
   readJsonBody,
@@ -14,7 +14,7 @@ export const dynamic = "force-dynamic";
 const ECHO_MAX_BYTES = 1024;
 
 export async function POST(request: Request): Promise<Response> {
-  if (isProductionDeployment()) return notFoundResponse();
+  if (!isDeviceCheckEnabled()) return notFoundResponse();
   const body = await readJsonBody(request, ECHO_MAX_BYTES);
   if (!body.ok) {
     return jsonResponse({ result: "rejected", error: body.error }, body.status);

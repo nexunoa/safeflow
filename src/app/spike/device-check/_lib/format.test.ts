@@ -1,5 +1,6 @@
 import { describe, expect, test } from "vitest";
 import {
+  describeError,
   formatBytes,
   formatDuration,
   formatTimestamp,
@@ -57,5 +58,15 @@ describe("容量", () => {
     [5 * 1024 * 1024 * 1024, "5.0 GB"],
   ])("%s → %s", (bytes, text) => {
     expect(formatBytes(bytes)).toBe(text);
+  });
+});
+
+describe("エラーの表示", () => {
+  test("名前と内容を出す（IndexedDB の DOMException も）", () => {
+    expect(describeError(new TypeError("x is not a function"))).toBe("TypeError: x is not a function");
+    expect(describeError(new DOMException("backing store", "UnknownError"))).toBe(
+      "UnknownError: backing store",
+    );
+    expect(describeError("text")).toBe("text");
   });
 });

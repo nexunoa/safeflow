@@ -80,6 +80,9 @@ export interface DeviceReport {
     last_sent_at: string | null;
     oldest_pending_at: string | null;
     sent_via: Record<SendVia, number>;
+    /** Background Sync で送れた件数のうち、画面を閉じていたとき・開いていたとき */
+    background_sync_window_closed: number;
+    background_sync_window_open: number;
   };
   cookie_probe: {
     state: CookieProbeState;
@@ -314,6 +317,16 @@ function readReport(input: unknown): DeviceReport {
           readInt(sentVia[via], `outbox.sent_via.${via}`, MAX_COUNT),
         ]),
       ) as Record<SendVia, number>,
+      background_sync_window_closed: readInt(
+        outbox.background_sync_window_closed,
+        "outbox.background_sync_window_closed",
+        MAX_COUNT,
+      ),
+      background_sync_window_open: readInt(
+        outbox.background_sync_window_open,
+        "outbox.background_sync_window_open",
+        MAX_COUNT,
+      ),
     },
     cookie_probe: {
       state: readOneOf(cookie.state, "cookie_probe.state", COOKIE_PROBE_STATES),

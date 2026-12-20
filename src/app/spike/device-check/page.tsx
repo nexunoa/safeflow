@@ -1,15 +1,15 @@
 // 端末の確認用ページ（使い捨てのスパイク。TEST_PLAN §5.16 SPIKE-01〜07、TASKS T0-12・T0-13）。
-// 本番（VERCEL_ENV=production）では 404。DB・Better Auth は使わない。
+// 動かすのは Preview（VERCEL_ENV=preview）とローカル（VERCEL_ENV 未設定）だけ。ほかは 404。DB・Better Auth は使わない。
 import type { Metadata, Viewport } from "next";
 import { notFound } from "next/navigation";
 import { MANIFEST_PATH } from "./_lib/constants";
-import { isProductionDeployment } from "./_lib/http";
+import { isDeviceCheckEnabled } from "./_lib/http";
 import { DeviceCheck } from "./device-check";
 
 export const dynamic = "force-dynamic";
 
 export function generateMetadata(): Metadata {
-  if (isProductionDeployment()) notFound();
+  if (!isDeviceCheckEnabled()) notFound();
   return {
     title: "端末の確認（テスト用）",
     description: "ホーム画面に追加したときの動きを確かめる、テスト用のページです。",
@@ -28,6 +28,6 @@ export const viewport: Viewport = {
 };
 
 export default function DeviceCheckPage() {
-  if (isProductionDeployment()) notFound();
+  if (!isDeviceCheckEnabled()) notFound();
   return <DeviceCheck />;
 }

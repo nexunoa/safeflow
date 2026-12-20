@@ -50,3 +50,12 @@ export function formatBytes(bytes: number | null): string {
   }
   return `${i === 0 ? value : value.toFixed(1)} ${units[i]}`;
 }
+
+/** 画面に出すエラーの文字列（名前と内容。IndexedDB の失敗は DOMException の名前で種類がわかる） */
+export function describeError(e: unknown): string {
+  if (e instanceof Error) return `${e.name}: ${e.message}`;
+  if (typeof DOMException !== "undefined" && e instanceof DOMException) {
+    return `${e.name}: ${e.message}`;
+  }
+  return String(e);
+}

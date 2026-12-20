@@ -40,6 +40,11 @@ export interface OutboxItem {
   /** サーバが返した受信時刻 */
   server_received_at: string | null;
   sent_via: SendVia | null;
+  /**
+   * Service Worker（Background Sync）が送れたときに、このページの画面が開いていたか。
+   * ページが送ったとき・確かめられなかったときは null（この項目が無い古い記録も null と同じ）
+   */
+  sent_window_open?: boolean | null;
 }
 
 export type SendOutcome =
@@ -69,15 +74,20 @@ export function createOutboxItem(clientUuid: string, now: Date): OutboxItem {
     sent_at: null,
     server_received_at: null,
     sent_via: null,
+    sent_window_open: null,
   };
 }
 
-/** 送信の結果を反映する。送信済みの項目は変えない（同じ項目を2回送っても結果は1回分） */
+/**
+ * 送信の結果を反映する。送信済みの項目は変えない（同じ項目を2回送っても結果は1回分）。
+ * windowOpen：Service Worker が送ったときの、画面が開いていたか（ページが送るときは null）
+ */
 export function applySendOutcome(
   item: OutboxItem,
   outcome: SendOutcome,
   now: Date,
   via: SendVia,
+  windowOpen: boolean | null = null,
 ): OutboxItem {
   if (item.status === "sent") return item;
   const nowIso = now.toISOString();
@@ -99,6 +109,7 @@ export function applySendOutcome(
       sent_at: nowIso,
       server_received_at: outcome.received_at,
       sent_via: via,
+      sent_window_open: windowOpen,
     };
   }
   return {
@@ -146,6 +157,10 @@ export interface OutboxSummary {
   last_sent_at: string | null;
   oldest_pending_at: string | null;
   sent_via: Record<SendVia, number>;
+  /** Background Sync で送れた件数のうち、画面を閉じていたとき（Background Sync が働いた証拠） */
+  background_sync_window_closed: number;
+  /** Background Sync で送れた件数のうち、画面が開いていたとき（裏に回っていた画面を含む） */
+  background_sync_window_open: number;
 }
 
 export function summarizeOutbox(items: readonly OutboxItem[]): OutboxSummary {
@@ -157,10 +172,17 @@ export function summarizeOutbox(items: readonly OutboxItem[]): OutboxSummary {
   let sent = 0;
   let lastSentAt: string | null = null;
   let oldestPendingAt: string | null = null;
+  let bgClosed = 0;
+  let bgOpen = 0;
   for (const item of items) {
     if (item.status === "sent") {
       sent += 1;
       if (item.sent_via) sentVia[item.sent_via] += 1;
+      if (item.sent_via === "background_sync") {
+        // 確かめられなかったもの（null・古い記録）はどちらにも数えない
+        if (item.sent_window_open === false) bgClosed += 1;
+        if (item.sent_window_open === true) bgOpen += 1;
+      }
       if (item.sent_at && (lastSentAt === null || item.sent_at > lastSentAt)) {
         lastSentAt = item.sent_at;
       }
@@ -177,6 +199,8 @@ export function summarizeOutbox(items: readonly OutboxItem[]): OutboxSummary {
     last_sent_at: lastSentAt,
     oldest_pending_at: oldestPendingAt,
     sent_via: sentVia,
+    background_sync_window_closed: bgClosed,
+    background_sync_window_open: bgOpen,
   };
 }
 

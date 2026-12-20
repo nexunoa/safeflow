@@ -43,7 +43,7 @@ function interpretEchoResponse(httpStatus, body, expectedUuid) {
   return { kind: "failed", reason: "bad_response", http_status: httpStatus };
 }
 
-function applySendOutcome(item, outcome, now, via) {
+function applySendOutcome(item, outcome, now, via, windowOpen) {
   if (item.status === "sent") return item;
   var nowIso = now.toISOString();
   if (outcome.kind === "failed" && outcome.reason === "offline") {
@@ -60,7 +60,8 @@ function applySendOutcome(item, outcome, now, via) {
       last_http_status: null,
       sent_at: nowIso,
       server_received_at: outcome.received_at,
-      sent_via: via
+      sent_via: via,
+      sent_window_open: windowOpen === undefined ? null : windowOpen
     });
   }
   return Object.assign({}, attempted, {
@@ -273,13 +274,28 @@ async function flushOutbox(via) {
     for (var i = 0; i < items.length; i++) {
       var outcome = await sendEcho(items[i]);
       if (outcome.kind !== "acknowledged") left++;
+      // 送れたときに画面が開いていたか（閉じていたのに送れた件数で、Background Sync が働いたかを見る）
+      var windowOpen = outcome.kind === "acknowledged" ? await isPageWindowOpen() : null;
       await updateOutboxItem(db, items[i].client_uuid, function (current) {
-        return applySendOutcome(current, outcome, new Date(), via);
+        return applySendOutcome(current, outcome, new Date(), via, windowOpen);
       });
     }
     return left;
   } finally {
     db.close();
+  }
+}
+
+// このページ（basePath）の画面（window クライアント）があるか。裏に回っている画面も「ある」。
+// 確かめられなければ null
+async function isPageWindowOpen() {
+  try {
+    var list = await self.clients.matchAll({ type: "window", includeUncontrolled: true });
+    return list.some(function (c) {
+      try { return new URL(c.url).pathname === CONFIG.basePath; } catch (e) { return false; }
+    });
+  } catch (e) {
+    return null;
   }
 }
 

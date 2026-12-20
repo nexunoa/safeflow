@@ -4,6 +4,7 @@
 import {
   BASE_PATH,
   CACHE_NAME,
+  CACHE_PREFIX,
   ECHO_PATH,
   REPORT_PATH,
   SEND_TIMEOUT_MS,
@@ -14,7 +15,9 @@ import {
 } from "./constants";
 import type { CookieProbeResponse } from "./cookie-probe";
 import { createDummyEmergencyCard, isEmergencyCardRecord } from "./emergency-card";
+import { describeError } from "./format";
 import {
+  deleteDb,
   kvGet,
   kvSet,
   kvUpdate,
@@ -138,6 +141,8 @@ async function collectEnv(): Promise<EnvStatus> {
 }
 
 export interface Snapshot {
+  /** 端末の状態と保存を読み終えた時刻（画面の「確認した時刻」） */
+  loaded_at: string;
   env: EnvStatus;
   testId: string;
   launches: LaunchRecord;
@@ -166,6 +171,7 @@ export async function loadSnapshot(): Promise<Snapshot> {
     ]);
   if (!testId || !launches) throw new Error("launch record missing");
   return {
+    loaded_at: new Date().toISOString(),
     env,
     testId,
     launches,
@@ -266,13 +272,30 @@ export async function registerBackgroundSyncIfPending(): Promise<void> {
 }
 
 /** offline：ブラウザの表示が圏外。unreachable：ブラウザの表示はつながっているが、送信先に届かない */
-export type CookieCheck =
+export type CookieCheckState =
   | "checking"
   | "present"
   | "absent"
   | "offline"
   | "unreachable"
   | "failed";
+
+export interface CookieCheck {
+  state: CookieCheckState;
+  /** 確かめた時刻（確認中は null） */
+  at: string | null;
+  /** サーバの応答（present・absent のときだけ） */
+  probe: CookieProbeResponse | null;
+  /** サーバには確かめられたが、結果を端末に保存できなかった（通信の失敗とは分ける） */
+  save_error: string | null;
+}
+
+export const COOKIE_CHECKING: CookieCheck = {
+  state: "checking",
+  at: null,
+  probe: null,
+  save_error: null,
+};
 
 function isCookieProbeResponse(v: unknown): v is CookieProbeResponse {
   return (
@@ -283,22 +306,38 @@ function isCookieProbeResponse(v: unknown): v is CookieProbeResponse {
 }
 
 export async function checkCookie(): Promise<CookieCheck> {
-  if (!navigator.onLine) return "offline";
+  const notChecked = (state: CookieCheckState): CookieCheck => ({
+    state,
+    at: new Date().toISOString(),
+    probe: null,
+    save_error: null,
+  });
+  if (!navigator.onLine) return notChecked("offline");
+  let probe: CookieProbeResponse;
   try {
     const res = await fetchWithTimeout(SESSION_PATH);
     const body: unknown = await res.json().catch(() => null);
-    if (!res.ok || !isCookieProbeResponse(body)) return "failed";
-    await kvSet(KV_KEYS.cookieProbe, {
-      checked_at: new Date().toISOString(),
-      state: body.present ? "present" : "absent",
-      issued_at: body.issued_at,
-      age_ms: body.age_ms,
-      id_prefix: body.id_prefix,
-    } satisfies CookieProbeRecord);
-    return body.present ? "present" : "absent";
+    if (!res.ok || !isCookieProbeResponse(body)) return notChecked("failed");
+    probe = body;
   } catch {
-    return navigator.onLine ? "unreachable" : "offline";
+    return notChecked(navigator.onLine ? "unreachable" : "offline");
   }
+  const at = new Date().toISOString();
+  const state = probe.present ? "present" : "absent";
+  // 保存の失敗は通信の失敗（つながりません）にしない。サーバには確かめられている
+  let saveError: string | null = null;
+  try {
+    await kvSet(KV_KEYS.cookieProbe, {
+      checked_at: at,
+      state,
+      issued_at: probe.issued_at,
+      age_ms: probe.age_ms,
+      id_prefix: probe.id_prefix,
+    } satisfies CookieProbeRecord);
+  } catch (e) {
+    saveError = describeError(e);
+  }
+  return { state, at, probe, save_error: saveError };
 }
 
 export async function sendReport(
@@ -416,14 +455,14 @@ async function launch(): Promise<CookieCheck> {
     isEmergencyCardRecord(current) ? current : createDummyEmergencyCard(new Date()),
   );
   const cookieCheck = await checkCookie();
-  if (cookieCheck === "unreachable" && launchedOnline) {
+  if (cookieCheck.state === "unreachable" && launchedOnline) {
     // ブラウザの表示はつながっているが、実際には届かなかった起動も「圏外での起動」に数える
     await kvUpdate<LaunchRecord>(KV_KEYS.launches, (current) => {
       const base = current ?? launchRecord;
       return { ...base, offline_count: base.offline_count + 1 };
     });
   }
-  if (launchRecord.count === 1 && cookieCheck === "present") {
+  if (launchRecord.count === 1 && cookieCheck.state === "present") {
     // 端末内の記録は初回なのに、前に発行したテスト用 Cookie が残っている
     await kvUpdate<LaunchRecord>(KV_KEYS.launches, (current) => ({
       ...(current ?? launchRecord),
@@ -433,4 +472,84 @@ async function launch(): Promise<CookieCheck> {
   await flushOutbox("launch");
   await registerBackgroundSyncIfPending();
   return cookieCheck;
+}
+
+// ---- 後片付け（この確認用アプリのデータを消す） ----
+
+export interface ClearResult {
+  at: string;
+  service_worker: "unregistered" | "not_registered" | "unsupported" | "failed";
+  caches: "deleted" | "unsupported" | "failed";
+  /** 消したキャッシュの数 */
+  caches_deleted: number;
+  indexed_db: "deleted" | "blocked" | "failed";
+  cookie: "deleted" | "offline" | "unreachable" | "failed";
+}
+
+/**
+ * Service Worker の登録解除・キャッシュ・IndexedDB・テスト用 Cookie を消す。
+ * 1つが失敗しても残りは続け、それぞれの結果を返す。
+ * Service Worker を先に止める（Background Sync で DB・キャッシュを作り直させないため）。
+ */
+export async function clearDeviceCheckData(): Promise<ClearResult> {
+  let serviceWorker: ClearResult["service_worker"] = "unsupported";
+  if ("serviceWorker" in navigator) {
+    try {
+      const reg = await navigator.serviceWorker.getRegistration(SW_SCOPE);
+      // このページ用の登録だけを外す（ほかの scope の登録には触らない）
+      if (!reg || new URL(reg.scope).pathname !== SW_SCOPE) {
+        serviceWorker = "not_registered";
+      } else {
+        serviceWorker = (await reg.unregister()) ? "unregistered" : "failed";
+      }
+    } catch {
+      serviceWorker = "failed";
+    }
+  }
+
+  let cachesState: ClearResult["caches"] = "unsupported";
+  let cachesDeleted = 0;
+  if ("caches" in window) {
+    try {
+      const names = (await caches.keys()).filter((n) => n.startsWith(CACHE_PREFIX));
+      for (const name of names) {
+        if (await caches.delete(name)) cachesDeleted += 1;
+      }
+      cachesState = "deleted";
+    } catch {
+      cachesState = "failed";
+    }
+  }
+
+  const indexedDb: ClearResult["indexed_db"] = await deleteDb().catch(
+    () => "failed" as const,
+  );
+
+  let cookie: ClearResult["cookie"];
+  if (!navigator.onLine) {
+    cookie = "offline";
+  } else {
+    try {
+      const res = await fetchWithTimeout(SESSION_PATH, { method: "DELETE" });
+      const body: unknown = await res.json().catch(() => null);
+      cookie =
+        res.ok &&
+        typeof body === "object" &&
+        body !== null &&
+        (body as { result?: unknown }).result === "deleted"
+          ? "deleted"
+          : "failed";
+    } catch {
+      cookie = navigator.onLine ? "unreachable" : "offline";
+    }
+  }
+
+  return {
+    at: new Date().toISOString(),
+    service_worker: serviceWorker,
+    caches: cachesState,
+    caches_deleted: cachesDeleted,
+    indexed_db: indexedDb,
+    cookie,
+  };
 }

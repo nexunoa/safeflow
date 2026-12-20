@@ -1,15 +1,20 @@
 // サーバ側（Route Handler）の共通処理。
-// 本番（VERCEL_ENV=production）では、ページ・すべての Route Handler を 404 にする。
 // 環境変数は VERCEL_ENV 以外は読まない。
 
-export function isProductionDeployment(): boolean {
-  return process.env.VERCEL_ENV === "production";
+/**
+ * この確認用ページを動かしてよい環境か。許可する環境だけを挙げる（それ以外は 404）。
+ * - VERCEL_ENV=preview：Vercel の Preview
+ * - VERCEL_ENV が未設定：ローカル（next dev、Playwright 確認用の next start）
+ * production・development など、Vercel 上のほかの環境は動かさない。空文字も動かさない。
+ */
+export function isDeviceCheckEnabled(): boolean {
+  const env = process.env.VERCEL_ENV;
+  return env === undefined || env === "preview";
 }
 
-/** ログに出す環境名（ローカルは VERCEL_ENV が未設定） */
-export function environmentLabel(): string {
-  const env = process.env.VERCEL_ENV;
-  return env === "preview" || env === "development" ? env : "local";
+/** ログに出す環境名（動かすのは preview とローカルだけ） */
+export function environmentLabel(): "preview" | "local" {
+  return process.env.VERCEL_ENV === "preview" ? "preview" : "local";
 }
 
 export const NOINDEX_HEADERS = { "X-Robots-Tag": "noindex" } as const;

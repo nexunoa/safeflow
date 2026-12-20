@@ -1,7 +1,7 @@
 // Web App Manifest（確認用）。Android Chrome でホーム画面に追加（インストール）できる条件：
 // name / short_name、192px と 512px の PNG アイコン、start_url、display: standalone。
 import { BASE_PATH, ICON_PATH } from "../_lib/constants";
-import { isProductionDeployment, notFoundResponse } from "../_lib/http";
+import { isDeviceCheckEnabled, notFoundResponse } from "../_lib/http";
 
 export const dynamic = "force-dynamic";
 
@@ -23,7 +23,7 @@ const MANIFEST = {
 };
 
 export function GET(): Response {
-  if (isProductionDeployment()) return notFoundResponse();
+  if (!isDeviceCheckEnabled()) return notFoundResponse();
   return new Response(JSON.stringify(MANIFEST), {
     headers: {
       "Content-Type": "application/manifest+json; charset=utf-8",

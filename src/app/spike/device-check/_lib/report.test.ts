@@ -69,6 +69,10 @@ describe("結果の組み立て", () => {
     });
     expect(report.outbox).toMatchObject({ pending: 1, sent: 1 });
     expect(report.outbox.sent_via.launch).toBe(1);
+    expect(report.outbox).toMatchObject({
+      background_sync_window_closed: 0,
+      background_sync_window_open: 0,
+    });
     expect(report.env.storage_usage).toBe(12346);
     // 緊急連絡先・QR は中身を送らない
     expect(report.emergency_card).toEqual({
@@ -78,6 +82,25 @@ describe("結果の組み立て", () => {
     expect(report.qr).toEqual({ result: "read", length: 42, at: NOW.toISOString() });
     expect(JSON.stringify(report)).not.toContain("abcdef01");
 
+    const validated = validateReport(JSON.parse(JSON.stringify(report)));
+    expect(validated).toEqual({ ok: true, value: report });
+  });
+
+  test("Background Sync で送れた件数を、画面を閉じていたか・開いていたかで分けて送る", () => {
+    const ack = { kind: "acknowledged", received_at: NOW.toISOString() } as const;
+    const report = buildReport(
+      source({
+        outbox: [
+          applySendOutcome(createOutboxItem("00000000-0000-4000-8000-000000000011", NOW), ack, NOW, "background_sync", false),
+          applySendOutcome(createOutboxItem("00000000-0000-4000-8000-000000000012", NOW), ack, NOW, "background_sync", false),
+          applySendOutcome(createOutboxItem("00000000-0000-4000-8000-000000000013", NOW), ack, NOW, "background_sync", true),
+        ],
+      }),
+    );
+    expect(report.outbox).toMatchObject({
+      background_sync_window_closed: 2,
+      background_sync_window_open: 1,
+    });
     const validated = validateReport(JSON.parse(JSON.stringify(report)));
     expect(validated).toEqual({ ok: true, value: report });
   });
@@ -141,6 +164,8 @@ describe("サーバの検証", () => {
     ["env.storage_usage", (r: RawReport) => (r.env.storage_usage = -1)],
     ["launches.count", (r: RawReport) => (r.launches.count = 1.5)],
     ["outbox.sent_via.background_sync", (r: RawReport) => delete r.outbox.sent_via.background_sync],
+    ["outbox.background_sync_window_closed", (r: RawReport) => delete r.outbox.background_sync_window_closed],
+    ["outbox.background_sync_window_open", (r: RawReport) => (r.outbox.background_sync_window_open = -1)],
     ["cookie_probe.state", (r: RawReport) => (r.cookie_probe.state = "logged_in")],
     ["qr.result", (r: RawReport) => (r.qr.result = "https://example.com")],
     ["qr.length", (r: RawReport) => (r.qr.length = "42")],
