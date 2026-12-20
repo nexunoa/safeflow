@@ -377,7 +377,7 @@
 | 秘密（実行時に置かない） | 所有者ロールの接続文字列、Neon の API キー（CI でのブランチ作成用）、Vercel・GitHub のトークン | CI のシークレットと、担当者の手元だけ。Vercel の Functions の環境には置かないことを目標にする（§9.3 の注意） |
 
 - Next.js は `NEXT_PUBLIC_` 付きの変数をビルド時に JavaScript に埋め込みブラウザに配布する。秘密を読むモジュールには `server-only` を import し、`process.env` を読むのは DB・認証・Blob・AI の各モジュールだけにする
-- **アプリは Neon 統合が自動で入れる `DATABASE_URL` を使わない**。統合が入れる接続文字列は所有者側のロール（Preview では `neondb_owner` と明記されている）のため、RLS を通らないおそれがある。アプリは `app_user`・`auth_user` 用の別の変数だけを読み、起動時に接続ロールを確認する（§3.4.2、SEC-06）
+- **アプリは Neon 統合が自動で入れる `DATABASE_URL` を使わない**。統合が入れる接続文字列は所有者ロール `neondb_owner` で、BYPASSRLS を持ち RLS を素通りできる（2026-12-20 に Neon 実環境で確認。SPIKE_NEON.md C1）。実行環境から外す手順は D-057。アプリは `app_user`・`auth_user` 用の別の変数だけを読み、起動時に接続ロールを確認する（§3.4.2、SEC-06）
 - `BETTER_AUTH_SECRET` は Cookie の署名・暗号化に使う。漏えいするとセッションを偽造されるおそれがある。Better Auth は版付きの鍵（`BETTER_AUTH_SECRETS`）で、既存のセッションを壊さずに入れ替えられる
 
 ### 9.2 特権経路の一覧（v0.1 の「secret key の使用箇所」を置き換え）
@@ -480,7 +480,7 @@ RLS を通らない、または `withTenantTx` を通らない処理は次だけ
 | 8 | 画面ロック・タイムアウトの時間、作業員の画面ロックの有無、共有端末の形態（職長のスマホか据え置きタブレットか） | 要判断・要確認 | PM（パイロットで調整） |
 | 9 | KY記録・確認記録・監査ログの保存期間、契約終了時の持ち出しと削除 | 要確認 | 専門家・法務（SAFETY.md §6） |
 | 10 | 漏えい時の顧客企業との役割分担 | 要確認 | 法務 |
-| 11 | Neon 実環境での確認（Phase 1 着手の条件。TASKS.md）：`neondb_owner` の属性と `neon_superuser` への所属、SQL で作った `app_user`・`auth_user` が `neon_superuser` に属さないこと、スキーマを指定しない `ALTER DEFAULT PRIVILEGES` が効くこと、プーラー経由の `set_config` と並行要求（RLS-08）、連携が入れる `DATABASE_URL` のロールとアプリの実行環境からの除外（T0-17）、ブランチへのロールと権限の複製（スパイク §6） | 要検証 | Agent 04・09・11 |
+| 11 | Neon 実環境での確認（Phase 1 着手の条件。TASKS.md）：`neondb_owner` の属性と `neon_superuser` への所属、SQL で作った `app_user`・`auth_user` が `neon_superuser` に属さないこと、スキーマを指定しない `ALTER DEFAULT PRIVILEGES` が効くこと、プーラー経由の `set_config` と並行要求（RLS-08）、連携が入れる `DATABASE_URL` のロールとアプリの実行環境からの除外（T0-17）、ブランチへのロールと権限の複製（スパイク §6） | **ブランチへの複製以外は確認済み**（2026-12-20、SPIKE_NEON.md）。除外の手順は D-057、ブランチへの複製は T0-19 | Agent 04・09・11 |
 
 ## 15. 出典（2026-12-18 確認）
 

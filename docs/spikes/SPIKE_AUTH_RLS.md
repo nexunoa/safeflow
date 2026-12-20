@@ -104,6 +104,8 @@
 
 ## 6. Neon 実環境で要確認
 
+**2026-12-20 追記**：下の表の1〜5行目は Neon 実環境で確かめた（SPIKE_NEON.md の C1〜C4。A1・A2 のテストそのものではなく同じ観点の確認）。6行目（ブランチへの複製）と7行目（Neon Auth の無効化）は未確認。
+
 | 項目 | 確かめ方の例 |
 |---|---|
 | `neondb_owner` の属性（`rolbypassrls`・`rolsuper`・`neon_superuser` への所属） | `select rolname, rolsuper, rolbypassrls, rolcreaterole from pg_roles where rolname in ('neondb_owner', 'neon_superuser')`。推奨構成はどちらの結果でも成り立つが、記録として残す |

@@ -84,7 +84,7 @@
 | 主キー | `uuid`。端末で作られうる行（ky_sheets, ky_items, ky_participants, ky_participant_voids, near_miss_reports, attachments）は**端末が UUIDv4 を発行**（`crypto.randomUUID()`）。それ以外は `default gen_random_uuid()`。Better Auth のテーブルも uuid（`advanced.database.generateId: "uuid"`） |
 | テナント内の参照 | 子テーブルは `(tenant_id, 親_id)` の複合外部キーで親の `UNIQUE (tenant_id, id)` を参照する。別テナントの行を指す参照を DB レベルで作れなくするため（サーバのバグに対する防御） |
 | 時刻 | `timestamptz`。サーバ時刻は `created_at`・`updated_at`（`default now()`）。端末の操作時刻は `client_*_at`（端末の時計なので信用せず、参考値として表示する） |
-| 日付 | `work_date` などは `date`。会社のタイムゾーン（`tenants.timezone`、既定 `Asia/Tokyo`）で解釈する |
+| 日付 | `work_date` などは `date`。会社のタイムゾーン（`tenants.timezone`、既定 `Asia/Tokyo`）で解釈する。Neon のサーバーの TimeZone は GMT のため、`current_date` などサーバーの日付を既定値に使わない（SPIKE_NEON.md §2） |
 | 列挙値 | `text` ＋ `CHECK` 制約（enum 型は値の追加・変更が重いため）。値は英語、画面表示は日本語に変換 |
 | `updated_at` | 共通トリガー `private.set_updated_at()` で更新 |
 | 文字数 | `CHECK (char_length(x) BETWEEN a AND b)` で上限を持つ |
@@ -616,7 +616,7 @@ Better Auth の中核スキーマは `user`・`session`・`account`・`verificat
   - 不採用：「FORCE ＋ 所有者向けのテナント限定ポリシー」（関数の中でも他社の行が見えない多層防御）。全表へのポリシー追加、テナントの決まらないログイン前の `private.auth_*` の扱い、所有者による運用・バックアップ（`row_security=off`）の失敗があり MVP には重い。Phase 1 以降で必要なら再評価する（スパイク §2.2）。
 - 認証用のロールを分ける理由（D-045）：Better Auth の表は全テナントの利用者のメールアドレス・セッションを持ち、`tenant_id` がなく RLS の外にある。業務のクエリの不具合が認証情報に届かないようにする。
 - **`app_user`・`auth_user` は SQL の `CREATE ROLE` で作る**。Neon のコンソール・API で作ったロールは `neon_superuser` の権限を受け継ぎ、2023年8月以降に作られたプロジェクトでは `neon_superuser` に BYPASSRLS が含まれる。SQL で作ったロールは `neon_superuser` に属さない（出典：https://neon.com/docs/manage/roles ）。
-- Vercel のネイティブ連携が自動で入れる `DATABASE_URL` などは所有者のロールの接続文字列と想定される【要確認：T0-17、Neon 実環境で `select current_user`】ため、**アプリのコードでは使わない**。`app_user` 用の接続文字列を別の環境変数に置く（Agent 11）。FORCE に頼らない構成（D-052）なので、この変数をアプリの実行環境から外す手順（T0-17）が誤接続への備えの一つになる。
+- Vercel のネイティブ連携が自動で入れる `DATABASE_URL`・`DATABASE_URL_UNPOOLED` は所有者ロール `neondb_owner`（BYPASSRLS・CREATEROLE あり、`neon_superuser` に所属）の接続文字列である（2026-12-20 に確認。SPIKE_NEON.md C1）ため、**アプリのコードでは使わない**。実行環境から外す手順は D-057。`app_user` 用の接続文字列を別の環境変数に置く（Agent 11）。FORCE に頼らない構成（D-052）なので、この変数をアプリの実行環境から外す手順（T0-17）が誤接続への備えの一つになる。
 - Neon のブランチ（Vercel のプレビュー環境用など）にも `app_user`・`auth_user` とその権限が複製されること【要検証】（V-4）。
 
 擬似コード（所有者ロールで実行するマイグレーション。ロールの作成・関数の EXECUTE の取り消し・ENABLE のみの RLS はスパイク A1・A3 でローカルの PostgreSQL 16 に対して確認。Neon では未確認）：
@@ -679,7 +679,7 @@ export async function withTenantTx<T>(userId: string, fn: (tx: Tx, actor: Actor)
 }
 ```
 
-- `set_config(..., true)` は**トランザクション内だけ有効**（出典：https://www.postgresql.org/docs/current/functions-admin.html ）。Neon のプーラーはトランザクションモードの PgBouncer で、セッション単位の `SET` はサーバ側の接続に残り他の利用者に影響しうるため使えない（出典：https://neon.com/docs/connect/connection-pooling ）。したがって**セッション単位の `SET` は使わない**。
+- `set_config(..., true)` は**トランザクション内だけ有効**（出典：https://www.postgresql.org/docs/current/functions-admin.html ）。Neon のプーラーはトランザクションモードの PgBouncer で、セッション単位の `SET` はサーバ側の接続に残り他の利用者に影響しうるため使えない（出典：https://neon.com/docs/connect/connection-pooling ）。したがって**セッション単位の `SET` は使わない**。Neon で、セッション単位（`set_config(…, false)`）で入れた値が別のクライアントから見えることを再現した（SPIKE_NEON.md C3）。`set_config(…, false)` と `LOCAL` なしの `SET` はコードレビューで必ず指摘する。
 - プールはモジュールの最上位で作り、接続は `finally` で必ず返す。Fluid compute では `attachDatabasePool` を使う（出典：https://vercel.com/kb/guide/efficiently-manage-database-connection-pools-with-fluid-compute 、https://neon.com/docs/guides/vercel-connection-methods ）。プールに置くのは接続だけで、利用者ごとの状態は置かない。
 - 利用者 ID は Better Auth のセッションから取る（クライアントが送った値を使わない）。テナント ID は所属から決める（クライアントから受け取らない。D-054）。
 - **失敗を残す処理の約束**：参加コード・PIN・招待トークンの失敗は、`fn` が例外を投げずに「失敗の結果」を返し、失敗の記録をコミットしてから API がエラー応答を返す。例外で巻き戻すと失敗回数が残らない（v0.1 の不具合）。それ以外の業務ルール違反（確定条件を満たさないなど）は、残すものがないので例外で巻き戻してよい。
@@ -1319,7 +1319,7 @@ create trigger audit_logs_no_truncate
 | V-2 | iOS のホーム画面アプリでの Cookie セッションの維持（§8.7、D-041-9） | Phase 0 スパイク（実機）：**未検証**。Phase 1 着手の条件（TASKS.md） |
 | V-3 | Better Auth のテーブル名・列名の変更と uuid の ID（§3.20） | Phase 0 スパイク：**内蔵アダプタでローカル成立**（B5・B6）。Drizzle アダプタは使わない（D-055）。CLI の出力のマイグレーションへの取り込みは Phase 1 |
 | V-4 | Neon のブランチ（プレビュー環境・テスト用）での `app_user` と権限の複製（§4.1） | **Phase 1 着手前**（Neon 実環境。スパイク §6）：未検証 |
-| V-5 | `withTenantTx`：プーラー経由でトランザクション内の `set_config` が正しく効き、他のリクエストに漏れないこと（並行リクエストの自動テスト）（§4.2） | node-postgres のプールでは**ローカルで成立**（A2）。**Neon のプーラー経由は未検証**で、Phase 1 着手前に確認する（スパイク §6） |
+| V-5 | `withTenantTx`：プーラー経由でトランザクション内の `set_config` が正しく効き、他のリクエストに漏れないこと（並行リクエストの自動テスト）（§4.2） | node-postgres のプールでは**ローカルで成立**（A2）。**Neon のプーラー経由でも成立**（2026-12-20、SPIKE_NEON.md C3：並行40件で取り違え0、サーバー接続の使い回しを観測） |
 | V-6 | RLS 補助関数を使ったポリシーの性能（§4.3） | Phase 1 |
 | V-7 | `ON CONFLICT (id) DO NOTHING` と RLS の組み合わせ（§7.2） | Phase 2 |
 | V-8 | Blob の署名付きアップロード URL の発行方式、上書き不可のパスへの再送のエラーの形、iOS からの PUT（§10.3） | Phase 2 |
@@ -1329,7 +1329,7 @@ create trigger audit_logs_no_truncate
 
 ### 12.2 【要確認】（数値・規約・関係者）
 
-- Vercel 連携で Neon Auth を無効にできるか（D-041-1）。連携が入れる `DATABASE_URL` のロール（§4.1、T0-17）
+- Vercel 連携で Neon Auth を無効にできるか（D-041-1。2026-12-20 時点で有効になっており `neon_auth` スキーマがある）。連携が入れる `DATABASE_URL` のロールは確認済み（`neondb_owner`。§4.1、D-057）
 - Neon の `neondb_owner` の属性（`rolbypassrls`・`rolsuper`・`neon_superuser` への所属）、SQL で作った `app_user`・`auth_user` が `neon_superuser` に属さないこと、スキーマを指定しない `ALTER DEFAULT PRIVILEGES … REVOKE EXECUTE ON FUNCTIONS FROM PUBLIC` が Neon でも効くこと（D-052・D-053 の構成は `neondb_owner` の BYPASSRLS の有無によらず成り立つが、記録として残す。スパイク §6）
 - データの国外（シンガポール）保存の法務確認とプライバシーポリシーでの明示（D-041-9。パイロット前）
 - Blob ストアのリージョンを作成後に変えられるか（§10.1）

@@ -24,7 +24,7 @@
 | T0-11 | プロジェクト雛形（Next.js / TypeScript / Tailwind / shadcn/ui / Vitest / Playwright）と CI | Agent 11 | ✓ | T0-08 の後 |
 | T0-12 | **技術スパイク①** iOS ホーム画面アプリでの IndexedDB 保存・永続化・outbox 送信 | Agent 04 / 06 | ○ | 実機確認が必要 |
 | T0-13 | **技術スパイク②** 招待QR＋登録済み端末＋PIN による作業員ログイン（Better Auth 独自プラグイン）、iOS ホーム画面アプリでの Cookie セッション維持 | Agent 04 / 07 | ✱ 一部完了 | **一部完了：ローカル Postgres で成立**（Better Auth 1.7.30。職長アカウント・端末登録・PIN ログイン・ロック・Cookie の発行。SPIKE_AUTH_RLS.md B5〜B8）。**iOS 実機の Cookie（V-2）・アプリ内の QR 読み取りと端末登録（V-10）・Next 上の動作（`next dev`／Vercel Functions、`nextCookies`）は未検証**。Agent 09・10・12 の独立した確認は未実施。結果は D-055 に反映 |
-| T0-14 | Neon の `app_user` ロール・RLS・withTenantTx の検証（スパイク③） | Agent 04 / 09 | ✱ 一部完了 | **一部完了：ローカルで成立**（PostgreSQL 16 ＋ node-postgres のプール。SPIKE_AUTH_RLS.md A1〜A4）。**Neon 固有（`neondb_owner` の属性、プーラー経由の `set_config`、連携の `DATABASE_URL` のロール）は未検証**。結果は D-052〜D-054・D-056 に反映 |
+| T0-14 | Neon の `app_user` ロール・RLS・withTenantTx の検証（スパイク③） | Agent 04 / 09 | ✓ | ローカル（PostgreSQL 16。SPIKE_AUTH_RLS.md A1〜A4）と **Neon 実環境（2026-12-20。SPIKE_NEON.md C1〜C4）で成立**：SQL で作った NOBYPASSRLS ロールは `neon_superuser` に属さない、スキーマ指定なしの既定権限の取り消しが効く、プーラー経由の `set_config(…, true)` は並行40件で取り違え0。ブランチへの複製（V-4）は T0-19 へ。結果は D-052〜D-054・D-056〜D-058 に反映 |
 
 ### 最終レビューで残った課題（Phase 1 着手前に解消）
 
@@ -32,14 +32,15 @@
 |---|---|---|---|---|
 | T0-15 | SECURITY DEFINER 関数の所有者と FORCE RLS の要否を決め、SECURITY §3.4.2・DATABASE §4.1／§5.2・TEST_PLAN RLS-01 をそろえる（所有者に BYPASSRLS があると FORCE が効かない） | Agent 04 / 09 | ✓ | **D-052**（所有者が所有、ENABLE のみで FORCE なし、関数内で絞り込み）・D-053（PUBLIC の EXECUTE の取り消し）。設計書 v0.3 で SECURITY §3.4.2・DATABASE §4.1／§5.2・TEST_PLAN RLS-01 をそろえた（Agent 04。Agent 09 の確認は未実施） |
 | T0-16 | unlock_pin・revoke_user_sessions の管理者の分岐に「対象が自社の人か」の条件を追加し、RLS-09 に列挙（DATABASE §4.3・§8.8） | Agent 04 / 10 | ✓ | DATABASE §4.3（`can_manage_worker` の最初に自社の確認）・§8.8、TEST_PLAN RLS-09 を修正（v0.3）。スパイク A4 でローカルに確認。Agent 10 の確認は未実施 |
-| T0-17 | Neon 連携がアプリ環境に自動で入れる所有者ロールの接続文字列を外す手順を確定（ARCHITECTURE §2.2、SECURITY §9.3） | Agent 11 / 09 | ○ | **未着手**（Neon 実環境が必要）。D-052 で FORCE に頼らないため、所有者での誤接続への備え（SEC-06 と並ぶ）として必須 |
+| T0-17 | Neon 連携がアプリ環境に自動で入れる所有者ロールの接続文字列を外す手順を確定（ARCHITECTURE §2.2、SECURITY §9.3） | Agent 11 / 09 | ✓ | 連携の `DATABASE_URL`・`DATABASE_URL_UNPOOLED` は `neondb_owner`（BYPASSRLS あり）と確認（SPIKE_NEON C1）。手順は **D-057**：Phase 1 で `DATABASE_URL_APP`・`DATABASE_URL_AUTH` を設定したあと、プロジェクトと Neon の接続を外す（ユーザーの操作）。実施は T1 の最初のマイグレーションのとき |
+| T0-19 | Phase 1 の CI 整備：PostgreSQL 18 で DB テストを動かし、スパイク A1〜A4 を通し直す（D-058）。Neon のブランチに `app_user`・`auth_user` と権限が複製されるか（V-4）を確かめる | Agent 11 / 04 | ○ | Phase 1 の最初に行う（Phase 1 着手は妨げない） |
 | T0-18 | 軽微な修正：PDF 出力を POST に（API §7.2）、利用者交代・担当外れ時の端末の緊急情報は新しい情報の取得成功後に置き換え（SECURITY §4.2、SCREENS §6.3）、ログアウトの入口・「新しい版あり」・緊急連絡先未登録の表示（SCREENS WK-01・FM-01・§4.4）、ヒヤリハット区分の例 | Agent 04 / 05 | ○ | |
 
 ### Phase 1 着手の条件（スパイク②③の残り。D-052〜D-056 の構成を実環境で確かめる）
 
 ローカルの PostgreSQL 16 では成立したが、次の2つは実環境でしか確かめられない。**両方を満たすまで Phase 1（T1-01 以降）に着手しない**。
 
-1. **Neon 実環境での確認**（T0-14 の残り、T0-17。SPIKE_AUTH_RLS.md §6。Neon の開発用 DB が必要）
+1. **Neon 実環境での確認**（T0-14 の残り、T0-17。SPIKE_AUTH_RLS.md §6。Neon の開発用 DB が必要）→ **2026-12-20 に完了**（SPIKE_NEON.md）。ブランチへの複製（V-4）は T0-19、Neon Auth の無効化はユーザーの操作（パイロット前）に回した
    - `neondb_owner` の属性（`rolbypassrls`・`rolsuper`・`neon_superuser` への所属）を記録する（D-052 の構成はどちらでも成り立つが、記録として残す）
    - SQL で作った `app_user`・`auth_user`（NOBYPASSRLS）が `neon_superuser` に属さないこと
    - スキーマを指定しない `ALTER DEFAULT PRIVILEGES … REVOKE EXECUTE ON FUNCTIONS FROM PUBLIC` が Neon でも効くこと（D-053。スパイク A1 を Neon のブランチで実行）

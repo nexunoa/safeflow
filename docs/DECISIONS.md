@@ -97,3 +97,10 @@
 | D-054 | `withTenantTx(userId, fn)` とし、テナントは同じトランザクション内で有効な所属から引く（クライアントからテナントを受け取らない） | スパイク §3-6、1人1社の前提 |
 | D-055 | Better Auth は業務用の Drizzle とは別の接続（`auth_user` ロールの node-postgres プール、内蔵アダプタ）で動かす。ログイン前の独自エンドポイントには `formCsrfMiddleware` を付ける | スパイク §3-4、§3-8 |
 | D-056 | 列単位の権限を使う表は、Drizzle で許可した列だけの書き込み用・読み取り用の定義を別に持つ | スパイク §3-2 |
+
+## Neon 実環境の確認による PM 判断（2026-12-20。docs/spikes/SPIKE_NEON.md）
+
+| ID | 決定事項 | 根拠 |
+|---|---|---|
+| D-057 | アプリの実行環境（Vercel の Functions）には `app_user`・`auth_user` の接続文字列（`DATABASE_URL_APP`・`DATABASE_URL_AUTH`。Sensitive 型）だけを置く。Vercel の Neon 連携が入れる所有者ロールの接続文字列（`DATABASE_URL` など）は、Phase 1 で `app_user`・`auth_user` を作って2つの変数を設定したあと、safeflow プロジェクトと Neon の接続を外して実行環境から除く（ユーザーの操作）。所有者の接続文字列は CI のシークレットと担当者の手元だけに置く。Preview は共通の開発用ブランチを使い、デプロイごとの Neon ブランチの自動作成は使わない。それまでの間、Production は DB を使わない（仮ページのみ） | SPIKE_NEON C1：連携の `DATABASE_URL`・`DATABASE_URL_UNPOOLED` はどちらも `neondb_owner`（BYPASSRLS あり）。D-052 で FORCE に頼らないため、所有者での誤接続への備えとして必要（T0-17） |
+| D-058 | DB のテスト（CI・ローカル）は Neon と同じ PostgreSQL 18 で行う。Phase 1 の CI 整備で PostgreSQL 18 を使い、スパイク A1〜A4 を通し直す（T0-19） | SPIKE_NEON C1：Neon は 18.7。スパイク②③は 16 で確かめた |

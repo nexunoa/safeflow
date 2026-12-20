@@ -79,14 +79,14 @@ CLAUDE.md 第7章は Supabase を候補に挙げているが、アーキテク�
 |---|---|---|
 | `DATABASE_URL_APP` | `app_user` のプーラー経由の接続文字列 | Vercel（本番・プレビュー）、開発 |
 | `DATABASE_URL_AUTH` | `auth_user`（Better Auth 専用。D-045）のプーラー経由の接続文字列 | Vercel（本番・プレビュー）、開発 |
-| `DATABASE_URL_UNPOOLED`（所有者） | マイグレーション用の直接接続 | CI と開発者の端末だけ。**アプリの実行環境に置かない**（RLS に FORCE を付けないため、所有者での誤接続への備えの一つ。D-052）。Vercel 連携が自動で入れる変数を外す手順は T0-17（Agent 11・09。未着手、Neon 実環境が必要） |
+| `DATABASE_URL_UNPOOLED`（所有者） | マイグレーション用の直接接続 | CI と開発者の端末だけ。**アプリの実行環境に置かない**（RLS に FORCE を付けないため、所有者での誤接続への備えの一つ。D-052）。Vercel 連携が自動で入れる変数を外す手順は D-057（T0-17） |
 | `BETTER_AUTH_SECRET` | Better Auth の署名鍵 | Vercel、開発 |
 | Blob の認証 | Vercel の OIDC（既定）。必要な場合だけ読み書き用トークン | Vercel |
 | AI の APIキー | Phase 4 で F-10 を ON にする場合だけ | Vercel |
 | IP の HMAC 鍵 | 試行記録で IP を生で保存しないため（DATABASE.md §3.14） | Vercel |
 
 - `NEXT_PUBLIC_` を付けない。秘密を読むモジュールは `server-only` を import する。詳細は SECURITY.md（Agent 09）と Agent 11。
-- Vercel のネイティブ連携は `DATABASE_URL`（プーラー経由）・`DATABASE_URL_UNPOOLED`（直接）などを自動で設定する（出典：https://neon.com/docs/guides/vercel-native-integration ）。これらは所有者ロールのものと想定されるため【要確認】、アプリのコードは `app_user`・`auth_user` 用の変数だけを使う（DATABASE.md §4.1）。
+- Vercel のネイティブ連携は `DATABASE_URL`（プーラー経由）・`DATABASE_URL_UNPOOLED`（直接）などを自動で設定する（出典：https://neon.com/docs/guides/vercel-native-integration ）。これらは所有者ロール `neondb_owner`（BYPASSRLS あり）のものだと確認した（2026-12-20、SPIKE_NEON.md C1）。アプリのコードは `app_user`・`auth_user` 用の変数だけを使い、連携の接続は Phase 1 で外す（D-057）。Neon は PostgreSQL 18（D-058）。
 
 ---
 

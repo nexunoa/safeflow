@@ -473,7 +473,7 @@ CLAUDE.md 第5章により、安全にかかわる機能は Agent 03 の追加�
 | 古い・安い Android 端末での速度 | 実機の性能 | Phase 5 |
 | 共有端末（タブレット）での共有端末モードの運用 | 現場の運用 | Phase 3 |
 
-**クラウド環境（Neon・Vercel）が必要なもの**：Neon のプール経由の持ち越しがないこと（RLS-08）、`neon_superuser` に入っていないこと・`neondb_owner` の属性・スキーマを指定しない `ALTER DEFAULT PRIVILEGES` が Neon で効くこと（RLS-01 の一部。D-052・D-053）、起動時の接続ロールの確認（WRAP-03）、連携が入れる `DATABASE_URL` のロール（T0-17）、Blob の署名付きURL（RLS-13、SEC-08）、`Secure` 付きの Cookie（SESS-09。HTTPS が必要）、環境の分離（SEC-07）。
+**クラウド環境（Neon・Vercel）が必要なもの**（2026-12-20 に、RLS-08・RLS-01 の Neon 固有の部分・連携の `DATABASE_URL` のロールを、使い捨ての確認で先に確かめた。SPIKE_NEON.md。本実装のテストとしては Phase 1 で改めて行う）：Neon のプール経由の持ち越しがないこと（RLS-08）、`neon_superuser` に入っていないこと・`neondb_owner` の属性・スキーマを指定しない `ALTER DEFAULT PRIVILEGES` が Neon で効くこと（RLS-01 の一部。D-052・D-053）、起動時の接続ロールの確認（WRAP-03）、連携が入れる `DATABASE_URL` のロール（T0-17）、Blob の署名付きURL（RLS-13、SEC-08）、`Secure` 付きの Cookie（SESS-09。HTTPS が必要）、環境の分離（SEC-07）。
 
 対象の端末：iOS Safari と Android Chrome の最新2版程度（REQUIREMENTS.md §5）。用意できる実機の機種と OS の版は【要確認】。
 
